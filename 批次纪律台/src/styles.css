@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+@theme {
+  --color-paper: #f3efe6;
+  --color-paper-deep: #e7e1d4;
+  --color-card: #faf7f2;
+  --color-ink: #1c1915;
+  --color-muted: #6d655b;
+  --color-line: #ddd4c6;
+  --color-pine: #1e4636;
+  --color-pine-soft: #e4efe8;
+  --color-sell: #8d3428;
+  --color-sell-soft: #f6e6e2;
+  --color-brass: #7a5b2e;
+  --color-brass-soft: #f3ead8;
+  --color-on-ink: #f6f1e8;
+  --color-on-pine: #f4f7f4;
+  --color-on-sell: #fbf6f4;
+  --color-on-brass: #fbf7f0;
+  --font-sans: "WenQuanYi Zen Hei", "Liberation Sans", sans-serif;
+  --font-serif: "Liberation Serif", "WenQuanYi Zen Hei", serif;
+  --radius-lg: 1rem;
+}
+
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  html {
+    background: var(--color-paper);
+    color: var(--color-ink);
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--color-paper);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+  }
+
+  input[type="range"] {
+    accent-color: var(--color-ink);
+    width: 100%;
+    height: 1.75rem;
+  }
+}
+
+@utility num {
+  font-family: var(--font-serif);
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,71 @@
+{
+  "timezone": "Asia/Shanghai",
+  "schedule_weekdays": [0, 3, 6],
+  "schedule_time": "20:30",
+  "schedule_window_minutes": 90,
+  "daily_archive_time": "19:45",
+  "poll_interval_seconds": 300,
+  "news_interval_seconds": 3600,
+  "max_news_age_hours": 96,
+  "indices": [
+    {"secid": "1.000300", "tx": "sh000300", "name": "沪深300", "group": "A股核心宽基", "verify_url": "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000300"},
+    {"secid": "1.000985", "tx": "sh000985", "name": "中证全指", "group": "A股核心宽基", "verify_url": "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985"},
+    {"secid": "1.000510", "tx": "sh000510", "name": "中证A500", "group": "A股核心宽基", "verify_url": "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510"},
+    {"secid": "1.000688", "tx": "sh000688", "name": "科创50", "group": "A股成长宽基", "verify_url": "https://quote.eastmoney.com/zs000688.html"},
+    {"secid": "0.399006", "tx": "sz399006", "name": "创业板指", "group": "A股成长宽基", "verify_url": "https://quote.eastmoney.com/zs399006.html"},
+    {"secid": "1.000852", "tx": "sh000852", "name": "中证1000", "group": "小盘/情绪对照", "verify_url": "https://quote.eastmoney.com/zs000852.html"},
+    {"secid": "1.000922", "tx": "sh000922", "name": "中证红利", "group": "红利底仓基准", "verify_url": "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000922"},
+    {"secid": "1.512890", "tx": "sh512890", "name": "红利低波ETF", "group": "红利底仓基准", "verify_url": "https://quote.eastmoney.com/sh512890.html"},
+    {"secid": "100.HSI", "tx": "hkHSI", "yahoo": "^HSI", "name": "恒生指数", "group": "港股狙击风向", "verify_url": "https://finance.yahoo.com/quote/%5EHSI/"},
+    {"secid": "124.HSTECH", "tx": "hkHSTECH", "name": "恒生科技", "group": "港股狙击风向", "verify_url": "https://stock.finance.sina.com.cn/hkstock/quotes/HSTECH.html"},
+    {"secid": "100.SPX", "tx": "us.INX", "yahoo": "^GSPC", "name": "标普500", "group": "全球分散卫星", "verify_url": "https://finance.yahoo.com/quote/%5EGSPC/"},
+    {"secid": "100.NDX", "yahoo": "^NDX", "name": "纳斯达克100", "group": "全球分散卫星", "verify_url": "https://finance.yahoo.com/quote/%5ENDX/"},
+    {"secid": "1.518880", "tx": "sh518880", "name": "黄金ETF", "group": "抗通胀卫星", "verify_url": "https://quote.eastmoney.com/sh518880.html"}
+  ],
+  "policy_keywords": [
+    "政治局", "国务院", "国常会", "国新办", "人民银行", "中国央行", "央行降准", "央行降息", "央行宣布", "央行开展", "潘功胜",
+    "降准", "LPR", "MLF", "货币政策",
+    "中国财政部", "财政部", "发改委", "特别国债", "化债", "利息税", "国债利息", "消费补贴", "以旧换新",
+    "证监会", "金融监管总局", "平准基金", "汇金", "国家队", "回购再贷款", "市值管理",
+    "中长期资金", "险资", "社保基金", "印花税", "美联储", "FOMC", "对华关税", "NDAA"
+  ],
+  "policy_exclude_keywords": [
+    "广告", "抽奖", "直播带货", "招聘", "招聘启事",
+    "欧洲央行", "日本央行", "英国央行", "瑞士央行", "加拿大央行", "韩国央行", "澳洲联储",
+    "墨西哥央行", "匈牙利央行", "巴西央行", "俄罗斯央行", "土耳其央行", "印度央行", "印尼央行", "泰国央行", "菲律宾央行"
+  ],
+  "institution_keywords": [
+    "高盛", "摩根士丹利", "大摩", "瑞银", "摩根大通", "小摩", "花旗", "野村",
+    "美银", "汇丰", "桥水", "贝莱德", "富达",
+    "Goldman Sachs", "Morgan Stanley", "UBS", "JPMorgan", "JP Morgan",
+    "Citigroup", "Citi", "Nomura", "Bank of America", "HSBC", "Bridgewater", "BlackRock"
+  ],
+  "institution_market_keywords": [
+    "A股", "沪深300", "中国股市", "中国股票", "中证", "科创", "港股", "MSCI中国", "国债",
+    "China stocks", "China equities", "Chinese stocks", "Chinese equities",
+    "A-share", "A-shares", "CSI 300", "MSCI China", "Hang Seng"
+  ],
+  "rss_queries": [
+    {
+      "name": "外资投行中国股市展望(中文)",
+      "query": "(\"高盛\" OR \"摩根士丹利\" OR \"瑞银\" OR \"摩根大通\" OR \"花旗\" OR \"野村\" OR \"贝莱德\") (\"A股\" OR \"沪深300\" OR \"中国股市\" OR \"MSCI中国\" OR \"港股\")",
+      "hl": "zh-CN",
+      "gl": "CN",
+      "ceid": "CN:zh-Hans"
+    },
+    {
+      "name": "外资投行中国股市展望(英文)",
+      "query": "(\"Goldman Sachs\" OR \"Morgan Stanley\" OR \"UBS\" OR \"JPMorgan\" OR \"Citigroup\") (\"China stocks\" OR \"A-shares\" OR \"CSI 300\" OR \"MSCI China\")",
+      "hl": "en-US",
+      "gl": "US",
+      "ceid": "US:en"
+    },
+    {
+      "name": "国内宏观政策与化债动态(中文)",
+      "query": "(\"证监会\" OR \"人民银行\" OR \"财政部\" OR \"政治局\" OR \"汇金\") (\"A股\" OR \"资本市场\" OR \"降准\" OR \"降息\" OR \"化债\" OR \"中长期资金\" OR \"ETF\")",
+      "hl": "zh-CN",
+      "gl": "CN",
+      "ceid": "CN:zh-Hans"
+    }
+  ]
+}

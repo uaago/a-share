@@ -1,0 +1,2090 @@
+"""低β时代中国权益投资框架实时数据采集层（纯 Python 标准库，多源容错，全指标附可验证源头）。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import json
+import logging
+import re
+import statistics
+import time
+import urllib.parse
+
+from .http_client import http_get_bytes, http_get_json, http_get_text, parse_biff8_xls, safe_float
+from .models import (
+    LOCAL_TZ,
+    EtfFlowItem,
+    IndexSnapshot,
+    IndustryShareItem,
+    MetricPoint,
+    SourceEvidence,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+# 申万一级 31 个行业在东方财富的精确板块代码映射
+SHENWAN_31_INDUSTRIES: list[tuple[str, str, bool]] = [
+    ("BK0433", "农林牧渔", False),
+    ("BK1206", "基础化工", False),
+    ("BK0479", "钢铁", False),
+    ("BK0478", "有色金属", False),
+    ("BK1201", "电子", True),
+    ("BK1211", "汽车", False),
+    ("BK0456", "家用电器", False),
+    ("BK0438", "食品饮料", False),
+    ("BK0436", "纺织服饰", False),
+    ("BK1212", "轻工制造", False),
+    ("BK1216", "医药生物", False),
+    ("BK0427", "公用事业", False),
+    ("BK1210", "交通运输", False),
+    ("BK1202", "房地产", False),
+    ("BK1213", "商贸零售", False),
+    ("BK1214", "社会服务", False),
+    ("BK1283", "银行", False),
+    ("BK1203", "非银金融", False),
+    ("BK1217", "综合", False),
+    ("BK1208", "建筑材料", False),
+    ("BK1209", "建筑装饰", False),
+    ("BK1200", "电力设备", False),
+    ("BK1205", "机械设备", False),
+    ("BK1204", "国防军工", False),
+    ("BK1207", "计算机", True),
+    ("BK0486", "传媒", True),
+    ("BK1215", "通信", True),
+    ("BK0437", "煤炭", False),
+    ("BK0464", "石油石化", False),
+    ("BK0728", "环保", False),
+    ("BK1035", "美容护理", False),
+]
+
+CORE_NATIONAL_TEAM_ETFS: list[dict[str, str]] = [
+    {"code": "510300", "secid": "1.510300", "tx": "sh510300", "name": "沪深300ETF华泰柏瑞", "exchange": "SSE"},
+    {"code": "510310", "secid": "1.510310", "tx": "sh510310", "name": "沪深300ETF易方达", "exchange": "SSE"},
+    {"code": "510330", "secid": "1.510330", "tx": "sh510330", "name": "沪深300ETF华夏", "exchange": "SSE"},
+    {"code": "510050", "secid": "1.510050", "tx": "sh510050", "name": "上证50ETF华夏", "exchange": "SSE"},
+    {"code": "588000", "secid": "1.588000", "tx": "sh588000", "name": "科创50ETF华夏", "exchange": "SSE"},
+    {"code": "159915", "secid": "0.159915", "tx": "sz159915", "name": "创业板ETF易方达", "exchange": "SZSE"},
+]
+
+HOT_MAINLINE_PROXIES: list[tuple[str, str, str, str]] = [
+    ("sh512480", "1.512480", "半导体ETF(512480)", "https://quote.eastmoney.com/sh512480.html"),
+    ("sh515880", "1.515880", "通信ETF(515880)", "https://quote.eastmoney.com/sh515880.html"),
+    ("sh515050", "1.515050", "5G通信ETF(515050)", "https://quote.eastmoney.com/sh515050.html"),
+    ("sh000688", "1.000688", "科创50指数(000688)", "https://quote.eastmoney.com/zs000688.html"),
+]
+
+EM_HEADERS = {"Referer": "https://quote.eastmoney.com/"}
+CSINDEX_HEADERS = {"Referer": "https://www.csindex.com.cn/"}
+DANJUAN_HEADERS = {"Referer": "https://danjuanfunds.com/"}
+SSE_HEADERS = {"Referer": "https://www.sse.com.cn/market/funddata/volumn/etfvolumn/"}
+SZSE_HEADERS = {"Referer": "https://www.szse.cn/market/product/list/etfList/index.html"}
+SINA_HEADERS = {"Referer": "https://finance.sina.com.cn/"}
+
+
+def _now_str() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fmt_date_ymd(raw: str) -> str:
+    s = str(raw or "").strip()
+    if len(s) >= 10 and s[4] == "-":
+        return s[:10]
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return s
+
+
+def _make_unavailable(
+    metric_id: str,
+    category: str,
+    name: str,
+    source_name: str,
+    source_url: str,
+    api_url: str,
+    err: str,
+) -> MetricPoint:
+    return MetricPoint(
+        metric_id=metric_id,
+        category=category,
+        name=name,
+        value=None,
+        formatted_value="N/A (获取失败)",
+        status="unavailable",
+        evidence=SourceEvidence(
+            source_name=source_name,
+            source_url=source_url,
+            api_url=api_url,
+            fetched_at=_now_str(),
+            raw_excerpt=f"抓取异常: {err[:160]}",
+        ),
+        note=err[:160],
+    )
+
+
+def _em_quote_page_url(secid: str) -> str:
+    mkt, _, code = secid.partition(".")
+    if mkt == "90":
+        return f"https://quote.eastmoney.com/bk/90.{code}.html"
+    if mkt == "1":
+        return f"https://quote.eastmoney.com/sh{code}.html" if code.startswith(("5", "6")) else f"https://quote.eastmoney.com/zs{code}.html"
+    if mkt == "0":
+        return f"https://quote.eastmoney.com/sz{code}.html" if code.startswith(("1", "0", "30")) else f"https://quote.eastmoney.com/zs{code}.html"
+    if mkt == "2":
+        return f"https://quote.eastmoney.com/zs{code}.html"
+    if mkt in ("100", "124"):
+        return f"https://quote.eastmoney.com/gb/zs{code}.html"
+    if mkt == "107":
+        return f"https://quote.eastmoney.com/us/{code}.html"
+    if mkt == "112":
+        return f"https://quote.eastmoney.com/globalfuture/{code}.html"
+    if mkt == "133":
+        return f"https://quote.eastmoney.com/forex/{code}.html"
+    return "https://quote.eastmoney.com/"
+
+
+# ── 腾讯财经（稳健低限流主源）& Yahoo / 新浪 / 东财通用底层抓取 ──────────
+
+def _fetch_tencent_snapshots(tx_codes: list[str]) -> tuple[dict[str, dict], str]:
+    codes = [c for c in tx_codes if c]
+    if not codes:
+        return {}, ""
+    url = f"https://qt.gtimg.cn/q={','.join(codes)}"
+    raw = http_get_text(url, encoding="gbk", timeout=10, retries=2)
+    out: dict[str, dict] = {}
+    for line in raw.strip().splitlines():
+        if "=" not in line:
+            continue
+        prefix, payload = line.split("=", 1)
+        code = prefix.replace("v_", "").strip()
+        parts = payload.strip('"; ').split("~")
+        if len(parts) <= 32:
+            continue
+        price = safe_float(parts[3])
+        prev_close = safe_float(parts[4])
+        chg_val = safe_float(parts[31])
+        chg_pct = safe_float(parts[32])
+        if price is None or price <= 0:
+            continue
+        if chg_val is None and prev_close is not None:
+            chg_val = round(price - prev_close, 4)
+        out[code] = {
+            "name": parts[1],
+            "price": price,
+            "change_val": chg_val if chg_val is not None else 0.0,
+            "change_pct": chg_pct if chg_pct is not None else 0.0,
+        }
+    return out, url
+
+
+def _fetch_tencent_kline(tx_code: str, limit: int = 260) -> tuple[list[tuple[str, float, float]], str]:
+    """腾讯日K线（返回 [(date, close, volume_or_turnover_proxy), ...]）。"""
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={urllib.parse.quote(tx_code)},day,,,{limit},qfq"
+    data = http_get_json(url, timeout=10, retries=2)
+    node = ((data if isinstance(data, dict) else {}).get("data") or {}).get(tx_code) or {}
+    bars = node.get("qfqday") or node.get("day") or []
+    rows: list[tuple[str, float, float]] = []
+    for bar in bars:
+        if isinstance(bar, list) and len(bar) >= 6:
+            dt = str(bar[0])[:10]
+            close = safe_float(bar[2])
+            vol = safe_float(bar[5]) or 0.0
+            if dt and close is not None and close > 0:
+                # 估算成交额（ETF/股票成交量单位为手=100份，指数则作为量能代理）
+                rows.append((dt, close, close * vol * 100.0))
+    return rows, url
+
+
+def _fetch_yahoo_chart(symbol: str, range_str: str = "1y") -> tuple[list[tuple[str, float, float]], float | None, float | None, str]:
+    """Yahoo Finance 公开图表接口（支持美债/原油/DXY/USDCNH/美股指数/离岸中概ETF）。"""
+    encoded = urllib.parse.quote(symbol, safe="")
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?range={range_str}&interval=1d"
+    data = http_get_json(url, timeout=12, retries=2)
+    res_list = ((data if isinstance(data, dict) else {}).get("chart") or {}).get("result") or []
+    if not res_list:
+        return [], None, None, url
+    res = res_list[0]
+    meta = res.get("meta") or {}
+    last_price = safe_float(meta.get("regularMarketPrice"))
+    prev_close = safe_float(meta.get("chartPreviousClose") or meta.get("previousClose"))
+    timestamps = res.get("timestamp") or []
+    quote = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+    rows: list[tuple[str, float, float]] = []
+    for i, ts in enumerate(timestamps):
+        if i < len(closes) and closes[i] is not None:
+            dt = datetime.fromtimestamp(int(ts), tz=LOCAL_TZ).strftime("%Y-%m-%d")
+            c = float(closes[i])
+            v = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
+            rows.append((dt, c, c * v))
+    if last_price is None and rows:
+        last_price = rows[-1][1]
+    chg_pct = None
+    if len(rows) >= 2 and rows[-2][1] > 0:
+        chg_pct = round(((rows[-1][1] / rows[-2][1]) - 1.0) * 100.0, 2)
+    elif last_price is not None and prev_close and prev_close > 0:
+        chg_pct = round(((last_price / prev_close) - 1.0) * 100.0, 2)
+    return rows, last_price, chg_pct, url
+
+
+def _fetch_em_kline(secid: str, limit: int = 260) -> tuple[list[tuple[str, float, float]], str]:
+    url = (
+        "https://push2his.eastmoney.com/api/qt/stock/kline/get?"
+        + urllib.parse.urlencode(
+            {
+                "secid": secid,
+                "fields1": "f1,f2,f3",
+                "fields2": "f51,f53,f57",
+                "klt": "101",
+                "fqt": "0",
+                "end": "20500101",
+                "lmt": str(limit),
+            }
+        )
+    )
+    data = http_get_json(url, headers=EM_HEADERS, timeout=8, retries=1)
+    klines = ((data if isinstance(data, dict) else {}).get("data") or {}).get("klines") or []
+    rows: list[tuple[str, float, float]] = []
+    for line in klines:
+        parts = str(line).split(",")
+        if len(parts) >= 3:
+            c = safe_float(parts[1])
+            amt = safe_float(parts[2])
+            if c is not None:
+                rows.append((parts[0], c, amt if amt is not None else 0.0))
+    return rows, url
+
+
+def _fetch_eastmoney_ulist(secids: list[str], fields: str = "f2,f3,f4,f6,f12,f13,f14") -> tuple[dict[str, dict], str]:
+    url = (
+        "https://push2.eastmoney.com/api/qt/ulist.np/get?"
+        + urllib.parse.urlencode({"fltt": "2", "fields": fields, "secids": ",".join(secids)})
+    )
+    data = http_get_json(url, headers=EM_HEADERS, timeout=8, retries=1)
+    rows = ((data if isinstance(data, dict) else {}).get("data") or {}).get("diff") or []
+    out: dict[str, dict] = {}
+    for row in rows:
+        mkt = row.get("f13")
+        code = row.get("f12")
+        if mkt is not None and code:
+            out[f"{mkt}.{code}"] = row
+    return out, url
+
+
+def _fetch_kline_resilient(
+    *,
+    tx_code: str = "",
+    yahoo_sym: str = "",
+    secid: str = "",
+    limit: int = 260,
+) -> tuple[list[tuple[str, float, float]], str]:
+    """多源稳健日K线抓取：优先腾讯(国内/港股)或Yahoo(海外)，东财作最终兜底。"""
+    last_err: Exception | None = None
+    if tx_code:
+        try:
+            rows, u = _fetch_tencent_kline(tx_code, limit=limit)
+            if rows:
+                return rows, u
+        except Exception as exc:
+            last_err = exc
+    if yahoo_sym:
+        try:
+            rng = "2y" if limit > 200 else "3mo"
+            rows, _, _, u = _fetch_yahoo_chart(yahoo_sym, range_str=rng)
+            if rows:
+                return rows[-limit:], u
+        except Exception as exc:
+            last_err = exc
+    if secid:
+        try:
+            rows, u = _fetch_em_kline(secid, limit=limit)
+            if rows:
+                return rows, u
+        except Exception as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
+    return [], ""
+
+
+def describe_ma_trend(
+    price: float,
+    ma5: float | None,
+    ma20: float | None,
+    ma60: float | None,
+    bias_ma250_pct: float | None = None,
+) -> str:
+    if ma20 is None:
+        return "暂无均线"
+    above_5 = ma5 is not None and price >= ma5
+    above_20 = price >= ma20
+    above_60 = ma60 is not None and price >= ma60
+
+    if ma60 is not None:
+        if above_5 and above_20 and above_60 and (ma5 is not None and ma5 >= ma20):
+            base = "多头排列(站稳MA5·20·60)"
+        elif not above_5 and not above_20 and not above_60:
+            base = "弱势(跌破MA5·20·60)"
+        elif above_20 and not above_5:
+            base = "回踩MA5/守住MA20"
+        elif above_60 and not above_20:
+            base = "跌破MA20/考验MA60"
+        elif above_20 and not above_60:
+            base = "站上MA20/受MA60压制"
+        else:
+            base = "站上MA20" if above_20 else "位于MA20下方"
+    else:
+        base = "站上MA20" if above_20 else "位于MA20下方"
+
+    if bias_ma250_pct is not None:
+        return f"{base} | MA250乖离{bias_ma250_pct:+.1f}%"
+    return base
+
+
+# ── 中证指数 / 中债收益率 / 蛋卷估值 ──────────────────────────────────────
+
+def _fetch_csindex_indicator_xls(index_code: str) -> tuple[dict[str, object], str]:
+    url = f"https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/indicator/{index_code}indicator.xls"
+    raw = http_get_bytes(url, headers=CSINDEX_HEADERS)
+    rows = parse_biff8_xls(raw)
+    if len(rows) < 2 or len(rows[1]) < 10:
+        raise ValueError(f"CSIndex {index_code} indicator.xls 无有效数据")
+    latest = rows[1]
+    return (
+        {
+            "date": _fmt_date_ymd(str(latest[0])),
+            "code": str(latest[1]),
+            "name": str(latest[3]),
+            "pe1": safe_float(latest[6]),
+            "pe2": safe_float(latest[7]),
+            "dp1": safe_float(latest[8]),
+            "dp2": safe_float(latest[9]),
+        },
+        url,
+    )
+
+
+def _fetch_csindex_perf_history(index_code: str, days: int = 420) -> tuple[list[dict], str]:
+    """从中证指数官网获取历史每日收盘价、官方 PE 与全市场成交额 (tradingValue 亿元)。"""
+    end_dt = datetime.now(LOCAL_TZ)
+    start_dt = end_dt - timedelta(days=days)
+    url = (
+        "https://www.csindex.com.cn/csindex-home/perf/index-perf?"
+        + urllib.parse.urlencode(
+            {
+                "indexCode": index_code,
+                "startDate": start_dt.strftime("%Y%m%d"),
+                "endDate": end_dt.strftime("%Y%m%d"),
+            }
+        )
+    )
+    data = http_get_json(url, headers=CSINDEX_HEADERS)
+    items = (data if isinstance(data, dict) else {}).get("data") or []
+    return items, url
+
+
+def _fetch_treasury_yields_3y() -> tuple[list[dict], str]:
+    """分页拉取近 3+ 年中债与美债收益率（东财单页上限500条，拉2页=1000条覆盖完整3年）。"""
+    all_rows: list[dict] = []
+    first_url = ""
+    for page in (1, 2):
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            + urllib.parse.urlencode(
+                {
+                    "reportName": "RPTA_WEB_TREASURYYIELD",
+                    "columns": "SOLAR_DATE,EMM00588704,EMM00166466,EMM00166469,EMG00001306,EMG00001310,EMG00001312",
+                    "pageNumber": str(page),
+                    "pageSize": "500",
+                    "sortColumns": "SOLAR_DATE",
+                    "sortTypes": "-1",
+                }
+            )
+        )
+        if page == 1:
+            first_url = url
+        data = http_get_json(url)
+        rows = ((data if isinstance(data, dict) else {}).get("result") or {}).get("data") or []
+        all_rows.extend(rows)
+        if len(rows) < 500:
+            break
+    return all_rows, first_url
+
+
+def _fetch_danjuan_valuations() -> tuple[dict[str, dict], str]:
+    url = "https://danjuanfunds.com/djapi/index_eva/dj"
+    data = http_get_json(url, headers=DANJUAN_HEADERS)
+    items = ((data if isinstance(data, dict) else {}).get("data") or {}).get("items") or []
+    return {str(it.get("index_code") or ""): it for it in items if it.get("index_code")}, url
+
+
+def _fetch_danjuan_pe_history(symbol: str = "SH000300", period: str = "3y") -> tuple[list[tuple[str, float]], str]:
+    url = f"https://danjuanfunds.com/djapi/index_eva/pe_history/{symbol}?day={period}"
+    data = http_get_json(url, headers=DANJUAN_HEADERS)
+    pts = ((data if isinstance(data, dict) else {}).get("data") or {}).get("index_eva_pe_growths") or []
+    out: list[tuple[str, float]] = []
+    for p in pts:
+        ts_ms = p.get("ts")
+        pe = safe_float(p.get("pe"))
+        if ts_ms and pe and pe > 0:
+            dt = datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d")
+            out.append((dt, pe))
+    return out, url
+
+
+def _lookup_prior_date_value(sorted_dates: list[str], date_map: dict[str, float], target: str) -> float | None:
+    if target in date_map:
+        return date_map[target]
+    lo, hi = 0, len(sorted_dates) - 1
+    ans = -1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if sorted_dates[mid] <= target:
+            ans = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return date_map[sorted_dates[ans]] if ans >= 0 else None
+
+
+def compute_rolling_erp_stats(
+    pe_series: list[tuple[str, float]],
+    bond_yield_by_date: dict[str, float],
+) -> tuple[float, float, float, float, float, int] | None:
+    """对齐 PE 序列与 10Y 国债收益率序列，计算最新 ERP、3年均值、标准差、Z-Score 与百分位。"""
+    if not pe_series or not bond_yield_by_date:
+        return None
+    sorted_bond_dates = sorted(bond_yield_by_date.keys())
+    erps: list[float] = []
+    for dt, pe in pe_series:
+        if pe <= 0:
+            continue
+        yld = _lookup_prior_date_value(sorted_bond_dates, bond_yield_by_date, dt)
+        if yld is None:
+            continue
+        erps.append((100.0 / pe) - yld)
+    if len(erps) < 20:
+        return None
+    latest = erps[-1]
+    mean_v = statistics.mean(erps)
+    std_v = statistics.stdev(erps)
+    zscore = (latest - mean_v) / std_v if std_v > 1e-9 else 0.0
+    pct_rank = (sum(1 for x in erps if x <= latest) / len(erps)) * 100.0
+    return latest, mean_v, std_v, zscore, pct_rank, len(erps)
+
+
+# ── 各业务维度采集函数 ────────────────────────────────────────────────────
+
+def collect_index_snapshots(
+    indices_cfg: list[dict],
+) -> tuple[list[IndexSnapshot], dict[str, list[tuple[str, float, float]]], list[str]]:
+    """抓取核心宽基、红利与全球指数快照及 MA5/MA20/MA60/MA250 均线（优先腾讯+Yahoo，极速零限流）。"""
+    warnings: list[str] = []
+    tx_codes = [item["tx"] for item in indices_cfg if item.get("tx")]
+    tx_snaps: dict[str, dict] = {}
+    tx_url = ""
+    try:
+        tx_snaps, tx_url = _fetch_tencent_snapshots(tx_codes)
+    except Exception as exc:
+        warnings.append(f"腾讯行情批量快照失败: {exc}")
+
+    snapshots: list[IndexSnapshot] = []
+    klines_cache: dict[str, list[tuple[str, float, float]]] = {}
+
+    for item in indices_cfg:
+        secid = item["secid"]
+        tx_code = item.get("tx", "")
+        yahoo_sym = item.get("yahoo", "")
+        kl: list[tuple[str, float, float]] = []
+        kline_url = tx_url
+        try:
+            kl, kline_url = _fetch_kline_resilient(
+                tx_code=tx_code, yahoo_sym=yahoo_sym, secid=secid, limit=260
+            )
+            klines_cache[secid] = kl
+        except Exception as exc:
+            warnings.append(f"指数 {item['name']}({secid}) K线抓取失败: {exc}")
+
+        snap = tx_snaps.get(tx_code)
+        price: float | None = snap["price"] if snap else (kl[-1][1] if kl else None)
+        if price is None:
+            continue
+
+        if snap:
+            chg_pct = snap["change_pct"]
+            chg_val = snap["change_val"]
+        elif len(kl) >= 2 and kl[-2][1] > 0:
+            chg_val = round(kl[-1][1] - kl[-2][1], 2)
+            chg_pct = round(((kl[-1][1] / kl[-2][1]) - 1.0) * 100.0, 2)
+        else:
+            chg_pct = chg_val = 0.0
+
+        ma5 = ma20 = ma60 = ma250 = bias250 = gain20 = gain60 = None
+        below_ma20 = None
+        as_of = kl[-1][0] if kl else datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+        closes = [row[1] for row in kl]
+        if len(closes) >= 5:
+            ma5 = round(sum(closes[-5:]) / 5.0, 2)
+        if len(closes) >= 20:
+            ma20 = round(sum(closes[-20:]) / 20.0, 2)
+            below_ma20 = price < ma20
+            if closes[-20] > 0:
+                gain20 = round(((price / closes[-20]) - 1.0) * 100.0, 2)
+        if len(closes) >= 60:
+            ma60 = round(sum(closes[-60:]) / 60.0, 2)
+            if closes[-60] > 0:
+                gain60 = round(((price / closes[-60]) - 1.0) * 100.0, 2)
+        if len(closes) >= 200:
+            win = min(250, len(closes))
+            ma250 = round(sum(closes[-win:]) / win, 2)
+            if ma250 > 0:
+                bias250 = round(((price / ma250) - 1.0) * 100.0, 2)
+
+        snapshots.append(
+            IndexSnapshot(
+                secid=secid,
+                code=secid.split(".", 1)[-1],
+                name=item.get("name") or secid,
+                group=item.get("group") or "宽基指数",
+                price=round(price, 3 if price < 20 else 2),
+                change_pct=round(chg_pct, 2),
+                change_val=round(chg_val, 2),
+                ma5=ma5,
+                ma20=ma20,
+                ma60=ma60,
+                ma250=ma250,
+                bias_ma250_pct=bias250,
+                gain_60d_pct=gain60,
+                gain_20d_pct=gain20,
+                below_ma20=below_ma20,
+                trend_note=describe_ma_trend(price, ma5, ma20, ma60, bias250),
+                source_url=item.get("verify_url") or _em_quote_page_url(secid),
+                api_url=kline_url,
+                as_of=as_of,
+            )
+        )
+    return snapshots, klines_cache, warnings
+
+
+def collect_valuation_metrics(
+    metrics: dict[str, MetricPoint],
+    warnings: list[str],
+) -> tuple[dict[str, float], dict[str, dict], list[dict]]:
+    """维度①：CSIndex 官方 PE/股息率 + 中债 10Y 3年序列 + 蛋卷 3Y PE-TTM + 滚动 3 年 ERP Z-Score。"""
+    fetched = _now_str()
+    cn10y_by_date: dict[str, float] = {}
+    treasury_rows: list[dict] = []
+    treasury_url = ""
+    cn10y_latest: float | None = None
+    cn10y_date = ""
+
+    # 1) 中债 & 美债收益率（3年完整日度序列）
+    try:
+        treasury_rows, treasury_url = _fetch_treasury_yields_3y()
+        for r in treasury_rows:
+            dt = _fmt_date_ymd(str(r.get("SOLAR_DATE") or ""))
+            cn10 = safe_float(r.get("EMM00166466"))
+            if dt and cn10 is not None:
+                cn10y_by_date[dt] = cn10
+                if cn10y_latest is None:
+                    cn10y_latest = cn10
+                    cn10y_date = dt
+        if cn10y_latest is not None:
+            metrics["cn10y_yield"] = MetricPoint(
+                metric_id="cn10y_yield",
+                category="valuation",
+                name="中国 10 年期国债收益率",
+                value=round(cn10y_latest, 4),
+                unit="%",
+                formatted_value=f"{cn10y_latest:.2f}%",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name="中国债券信息网 / 东方财富中债国债收益率曲线",
+                    source_url="https://data.eastmoney.com/cjsj/zgzs.html",
+                    api_url=treasury_url,
+                    as_of=cn10y_date,
+                    fetched_at=fetched,
+                    formula="中债 10 年期国债到期收益率 (EMM00166466)",
+                    raw_excerpt=f"SOLAR_DATE={cn10y_date}, 10Y={cn10y_latest:.4f}% (近3年样本 {len(cn10y_by_date)} 日)",
+                ),
+            )
+    except Exception as exc:
+        warnings.append(f"中债国债收益率抓取失败: {exc}")
+        metrics["cn10y_yield"] = _make_unavailable(
+            "cn10y_yield", "valuation", "中国 10 年期国债收益率",
+            "东方财富中债国债收益率曲线", "https://data.eastmoney.com/cjsj/zgzs.html", treasury_url, str(exc),
+        )
+
+    # 2) 中证指数公司官方每日 indicator.xls
+    csi_data: dict[str, tuple[dict[str, object], str]] = {}
+    for code, label in (("000985", "中证全指"), ("000300", "沪深300"), ("000510", "中证A500"), ("000922", "中证红利")):
+        try:
+            csi_data[code] = _fetch_csindex_indicator_xls(code)
+        except Exception as exc:
+            warnings.append(f"中证指数官方 {label}({code}) indicator.xls 获取失败: {exc}")
+
+    if "000985" in csi_data:
+        row985, url985 = csi_data["000985"]
+        pe2, pe1 = row985["pe2"], row985["pe1"]
+        if pe2 is not None:
+            metrics["csi_all_pe"] = MetricPoint(
+                metric_id="csi_all_pe",
+                category="valuation",
+                name="中证全指 PE-TTM (计算用股本 P/E2)",
+                value=round(float(pe2), 2),
+                unit="x",
+                formatted_value=f"{float(pe2):.2f}x",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方每日指标表 (CSIndex)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                    api_url=url985,
+                    as_of=str(row985["date"]),
+                    fetched_at=fetched,
+                    formula="000985indicator.xls 字段 P/E2（计算用股本口径，贴近全A流通PE-TTM）",
+                    raw_excerpt=f"Date={row985['date']}, P/E1={pe1}, P/E2={pe2}, D/P1={row985['dp1']}%",
+                ),
+            )
+        if pe1 is not None:
+            metrics["csi_all_pe1"] = MetricPoint(
+                metric_id="csi_all_pe1",
+                category="valuation",
+                name="中证全指 P/E1 (总股本口径)",
+                value=round(float(pe1), 2),
+                unit="x",
+                formatted_value=f"{float(pe1):.2f}x",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方每日指标表 (CSIndex)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                    api_url=url985,
+                    as_of=str(row985["date"]),
+                    fetched_at=fetched,
+                    formula="000985indicator.xls 字段 P/E1（总股本口径）",
+                    raw_excerpt=f"Date={row985['date']}, P/E1={pe1}",
+                ),
+            )
+    else:
+        metrics["csi_all_pe"] = _make_unavailable(
+            "csi_all_pe", "valuation", "中证全指 PE-TTM",
+            "中证指数有限公司 (CSIndex)", "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+            "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/indicator/000985indicator.xls",
+            "CSIndex indicator.xls 获取失败",
+        )
+
+    if "000510" in csi_data and csi_data["000510"][0]["pe2"] is not None:
+        r510, u510 = csi_data["000510"]
+        metrics["csi_a500_pe"] = MetricPoint(
+            metric_id="csi_a500_pe", category="valuation", name="中证A500 PE (P/E2)",
+            value=round(float(r510["pe2"]), 2), unit="x", formatted_value=f"{float(r510['pe2']):.2f}x", status="live",
+            evidence=SourceEvidence(
+                source_name="中证指数有限公司 (CSIndex)",
+                source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                api_url=u510, as_of=str(r510["date"]), fetched_at=fetched,
+                formula="000510indicator.xls 字段 P/E2",
+                raw_excerpt=f"Date={r510['date']}, P/E1={r510['pe1']}, P/E2={r510['pe2']}, D/P1={r510['dp1']}%",
+            ),
+        )
+
+    if "000922" in csi_data and csi_data["000922"][0]["dp1"] is not None:
+        r922, u922 = csi_data["000922"]
+        metrics["csi_div_dy"] = MetricPoint(
+            metric_id="csi_div_dy", category="valuation", name="中证红利股息率 (D/P1)",
+            value=round(float(r922["dp1"]), 2), unit="%", formatted_value=f"{float(r922['dp1']):.2f}%", status="live",
+            evidence=SourceEvidence(
+                source_name="中证指数有限公司 (CSIndex)",
+                source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000922",
+                api_url=u922, as_of=str(r922["date"]), fetched_at=fetched,
+                formula="000922indicator.xls 字段 D/P1（总股本股息率）",
+                raw_excerpt=f"Date={r922['date']}, P/E1={r922['pe1']}, D/P1={r922['dp1']}%",
+            ),
+        )
+
+    # 3) 蛋卷估值中心
+    danjuan_map: dict[str, dict] = {}
+    danjuan_url = "https://danjuanfunds.com/djapi/index_eva/dj"
+    try:
+        danjuan_map, danjuan_url = _fetch_danjuan_valuations()
+    except Exception as exc:
+        warnings.append(f"蛋卷指数估值接口抓取失败: {exc}")
+
+    hs300_dy: float | None = None
+    hs300_dy_ev: SourceEvidence | None = None
+    if "000300" in csi_data and csi_data["000300"][0]["dp1"] is not None:
+        r300, u300 = csi_data["000300"]
+        hs300_dy = float(r300["dp1"])
+        hs300_dy_ev = SourceEvidence(
+            source_name="中证指数有限公司官方每日指标表 (CSIndex)",
+            source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000300",
+            api_url=u300, as_of=str(r300["date"]), fetched_at=fetched,
+            formula="000300indicator.xls 字段 D/P1（沪深300总股本股息率）",
+            raw_excerpt=f"Date={r300['date']}, P/E1={r300['pe1']}, P/E2={r300['pe2']}, D/P1={r300['dp1']}%, D/P2={r300['dp2']}%",
+        )
+    elif "SH000300" in danjuan_map and safe_float(danjuan_map["SH000300"].get("yeild")) is not None:
+        dj300 = danjuan_map["SH000300"]
+        hs300_dy = float(dj300["yeild"]) * 100.0
+        dt300 = datetime.fromtimestamp(int(dj300["ts"]) / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d") if dj300.get("ts") else ""
+        hs300_dy_ev = SourceEvidence(
+            source_name="蛋卷基金指数估值中心 (备用源)",
+            source_url="https://danjuanfunds.com/djmodule/value-center",
+            api_url=danjuan_url, as_of=dt300, fetched_at=fetched,
+            formula="SH000300 股息率 yeild × 100%",
+            raw_excerpt=f"yeild={dj300.get('yeild')}",
+        )
+
+    if hs300_dy is not None and hs300_dy_ev is not None:
+        metrics["hs300_dy"] = MetricPoint(
+            metric_id="hs300_dy", category="valuation", name="沪深300 股息率 (D/P)",
+            value=round(hs300_dy, 2), unit="%", formatted_value=f"{hs300_dy:.2f}%", status="live",
+            evidence=hs300_dy_ev,
+        )
+        if cn10y_latest is not None:
+            spread = hs300_dy - cn10y_latest
+            metrics["hs300_cash_spread"] = MetricPoint(
+                metric_id="hs300_cash_spread", category="valuation", name="沪深300 硬现金利差 (股息率 − 10Y国债)",
+                value=round(spread, 2), unit="pct", formatted_value=f"{spread:+.2f} pct", status="live",
+                evidence=SourceEvidence(
+                    source_name="CSIndex 股息率 + 中债 10Y 国债收益率合成",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000300",
+                    api_url=hs300_dy_ev.api_url, as_of=hs300_dy_ev.as_of or cn10y_date, fetched_at=fetched,
+                    formula="硬现金利差 = 沪深300股息率 - 中国10年期国债收益率",
+                    raw_excerpt=f"{hs300_dy:.2f}% - {cn10y_latest:.2f}% = {spread:+.2f}pct",
+                ),
+            )
+
+    # 4) 沪深300 PE-TTM 与 滚动 3 年 ERP / Z-Score
+    erp_stats = None
+    hs300_pe_latest: float | None = None
+    erp_source_name = erp_source_url = erp_api_url = erp_as_of = erp_formula = ""
+    try:
+        dj_hist, dj_hist_url = _fetch_danjuan_pe_history("SH000300", "3y")
+        if dj_hist and cn10y_by_date:
+            erp_stats = compute_rolling_erp_stats(dj_hist, cn10y_by_date)
+            hs300_pe_latest = dj_hist[-1][1]
+            erp_as_of = dj_hist[-1][0]
+            erp_source_name = "蛋卷估值中心 (SH000300 3Y PE-TTM) + 中债 10Y 国债"
+            erp_source_url = "https://danjuanfunds.com/djmodule/value-center"
+            erp_api_url = dj_hist_url
+            erp_formula = "ERP = (100 / 沪深300 PE-TTM) - 中国10Y国债收益率；按近3年周频对齐序列计算均值、标准差与Z-Score"
+    except Exception as exc:
+        warnings.append(f"蛋卷 3Y 沪深300 PE-TTM 历史拉取失败，尝试回退 CSIndex: {exc}")
+
+    if erp_stats is None and cn10y_by_date:
+        try:
+            csi_rows, csi_url = _fetch_csindex_perf_history("000300", days=1130)
+            pe_series = [
+                (_fmt_date_ymd(str(r.get("tradeDate") or "")), float(r["peg"]))
+                for r in csi_rows
+                if safe_float(r.get("peg")) and float(r["peg"]) > 0
+            ]
+            erp_stats = compute_rolling_erp_stats(pe_series, cn10y_by_date)
+            if pe_series:
+                hs300_pe_latest = pe_series[-1][1]
+                erp_as_of = pe_series[-1][0]
+            erp_source_name = "中证指数官方 (000300 3Y 日度PE) + 中债 10Y 国债"
+            erp_source_url = "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000300"
+            erp_api_url = csi_url
+            erp_formula = "ERP = (100 / 沪深300 PE) - 中国10Y国债收益率；按近3年日频对齐序列计算均值、标准差与Z-Score"
+        except Exception as exc:
+            warnings.append(f"CSIndex 3Y 沪深300 PE 历史回退失败: {exc}")
+
+    if hs300_pe_latest is not None:
+        metrics["hs300_pe"] = MetricPoint(
+            metric_id="hs300_pe", category="valuation", name="沪深300 PE-TTM",
+            value=round(hs300_pe_latest, 2), unit="x", formatted_value=f"{hs300_pe_latest:.2f}x", status="live",
+            evidence=SourceEvidence(
+                source_name=erp_source_name.split(" + ")[0],
+                source_url=erp_source_url, api_url=erp_api_url, as_of=erp_as_of, fetched_at=fetched,
+                formula="沪深300 滚动市盈率 PE-TTM（交叉校验 CSIndex P/E1 与 P/E2）",
+                raw_excerpt=(
+                    f"PE-TTM={hs300_pe_latest:.2f}x"
+                    + (f" | CSIndex P/E1={csi_data['000300'][0]['pe1']}, P/E2={csi_data['000300'][0]['pe2']}" if "000300" in csi_data else "")
+                ),
+            ),
+        )
+
+    if erp_stats is not None:
+        erp_now, erp_mean, erp_std, erp_z, erp_pct, n_obs = erp_stats
+        metrics["hs300_erp"] = MetricPoint(
+            metric_id="hs300_erp", category="valuation", name="沪深300 实时股权风险溢价 (ERP)",
+            value=round(erp_now, 2), unit="%", formatted_value=f"{erp_now:.2f}%", status="live",
+            evidence=SourceEvidence(
+                source_name=erp_source_name, source_url=erp_source_url, api_url=erp_api_url,
+                as_of=erp_as_of, fetched_at=fetched, formula=erp_formula,
+                raw_excerpt=f"ERP={erp_now:.2f}% (3Y均值={erp_mean:.2f}%, 3Y标准差={erp_std:.2f}%, n={n_obs})",
+            ),
+        )
+        metrics["hs300_erp_3y_zscore"] = MetricPoint(
+            metric_id="hs300_erp_3y_zscore", category="valuation", name="沪深300 滚动 3 年 ERP Z-Score",
+            value=round(erp_z, 2), unit="SD", formatted_value=f"{erp_z:+.2f} SD", status="live",
+            evidence=SourceEvidence(
+                source_name=erp_source_name, source_url=erp_source_url, api_url=erp_api_url,
+                as_of=erp_as_of, fetched_at=fetched,
+                formula="Z-Score = (ERP_当前 - 滚动3年ERP均值) / 滚动3年ERP标准差（消除低利率制度漂移）",
+                raw_excerpt=f"({erp_now:.2f}% - {erp_mean:.2f}%) / {erp_std:.2f}% = {erp_z:+.2f} SD (样本={n_obs})",
+            ),
+        )
+        metrics["hs300_erp_3y_pct"] = MetricPoint(
+            metric_id="hs300_erp_3y_pct", category="valuation", name="沪深300 滚动 3 年 ERP 分位",
+            value=round(erp_pct, 1), unit="%", formatted_value=f"{erp_pct:.1f}%", status="live",
+            evidence=SourceEvidence(
+                source_name=erp_source_name, source_url=erp_source_url, api_url=erp_api_url,
+                as_of=erp_as_of, fetched_at=fetched,
+                formula="当前 ERP 在近 3 年滚动样本中的历史百分位（越低越贵，越高越便宜）",
+                raw_excerpt=f"分位={erp_pct:.1f}% (n={n_obs})",
+            ),
+        )
+
+    return cn10y_by_date, danjuan_map, treasury_rows
+
+
+def _fetch_sina_industry_fallback() -> tuple[list[IndustryShareItem], str]:
+    """新浪财经行业板块实时成交额（当东财 push2 限流时的稳健零限流备用源）。"""
+    url = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
+    raw = http_get_text(url, headers=SINA_HEADERS, encoding="gbk", timeout=10, retries=2)
+    m = re.search(r"=\s*(\{.*\})", raw, re.S)
+    if not m:
+        raise ValueError("无法解析新浪行业板块返回数据")
+    obj = json.loads(m.group(1))
+    tmt_kws = ("电子", "通信", "传媒", "软件", "计算机", "互联网", "半导体", "仪器仪表")
+    items: list[IndustryShareItem] = []
+    total_amt = 0.0
+    for code, val in obj.items():
+        parts = str(val).split(",")
+        if len(parts) < 8:
+            continue
+        name = parts[1].strip()
+        chg = safe_float(parts[5]) or 0.0
+        amt = safe_float(parts[7]) or 0.0
+        total_amt += amt
+        items.append(
+            IndustryShareItem(
+                bk_code=code,
+                name=name,
+                is_tmt=any(k in name for k in tmt_kws),
+                turnover_1d_yi=round(amt / 1e8, 2),
+                share_1d_pct=0.0,
+                change_pct=round(chg, 2),
+                source_url=f"https://vip.stock.finance.sina.com.cn/mkt/#{code}",
+            )
+        )
+    if total_amt > 0:
+        for it in items:
+            it.share_1d_pct = round((it.turnover_1d_yi * 1e8 / total_amt) * 100.0, 2)
+    items.sort(key=lambda x: x.turnover_1d_yi, reverse=True)
+    return items, url
+
+
+def collect_crowding_and_margin_metrics(
+    metrics: dict[str, MetricPoint],
+    total_ashare_5d_turnover_yi: float | None,
+    warnings: list[str],
+) -> tuple[list[IndustryShareItem], dict[str, float]]:
+    """维度②：行业成交占比（优先申万31行业，自动回退新浪行业板块）+ 热门主线MA250乖离 + 两融集中度。"""
+    fetched = _now_str()
+    top_industries: list[IndustryShareItem] = []
+    margin_summary: dict[str, float] = {}
+
+    # 1) 行业成交额占比：优先东方财富申万31一级行业，若 push2 限流则无缝降级至新浪行业板块
+    raw_inds: list[IndustryShareItem] = []
+    ind_source_name = ""
+    ind_api_url = ""
+    ind_status = "live"
+    latest_ind_date = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+
+    try:
+        secids = [f"90.{bk}" for bk, _, _ in SHENWAN_31_INDUSTRIES]
+        rows_map, ulist_url = _fetch_eastmoney_ulist(secids, fields="f2,f3,f6,f12,f13,f14")
+        total_1d_rmb = 0.0
+        for bk, name, is_tmt in SHENWAN_31_INDUSTRIES:
+            r = rows_map.get(f"90.{bk}")
+            if not r:
+                continue
+            amt = safe_float(r.get("f6")) or 0.0
+            chg = safe_float(r.get("f3")) or 0.0
+            total_1d_rmb += amt
+            raw_inds.append(
+                IndustryShareItem(
+                    bk_code=bk, name=name, is_tmt=is_tmt,
+                    turnover_1d_yi=round(amt / 1e8, 2), share_1d_pct=0.0,
+                    change_pct=chg, source_url=f"https://quote.eastmoney.com/bk/90.{bk}.html",
+                )
+            )
+        if total_1d_rmb > 0:
+            for ind in raw_inds:
+                ind.share_1d_pct = round((ind.turnover_1d_yi * 1e8 / total_1d_rmb) * 100.0, 2)
+        raw_inds.sort(key=lambda x: x.turnover_1d_yi, reverse=True)
+        ind_source_name = "东方财富申万一级31行业板块"
+        ind_api_url = ulist_url
+
+        # 仅在东财可用时补抓前4大+4个TMT行业5日K线
+        denom_5d_rmb = (total_ashare_5d_turnover_yi * 1e8) if total_ashare_5d_turnover_yi else (total_1d_rmb * 5.0)
+        seen_bks: set[str] = set()
+        for ind in raw_inds[:4] + [x for x in raw_inds if x.is_tmt]:
+            if ind.bk_code in seen_bks:
+                continue
+            seen_bks.add(ind.bk_code)
+            try:
+                kl, _ = _fetch_em_kline(f"90.{ind.bk_code}", limit=255)
+                if kl:
+                    latest_ind_date = kl[-1][0]
+                    t5 = sum(x[2] for x in kl[-5:])
+                    ind.turnover_5d_yi = round(t5 / 1e8, 2)
+                    if denom_5d_rmb > 0:
+                        ind.share_5d_pct = round((t5 / denom_5d_rmb) * 100.0, 2)
+                    closes = [x[1] for x in kl]
+                    if len(closes) >= 200:
+                        ma250 = sum(closes[-min(250, len(closes)):]) / min(250, len(closes))
+                        if ma250 > 0:
+                            ind.bias_ma250_pct = round(((closes[-1] / ma250) - 1.0) * 100.0, 2)
+                time.sleep(0.15)
+            except Exception:
+                break
+    except Exception as exc:
+        LOGGER.warning("Eastmoney SW31 industry fetch failed, falling back to Sina: %s", exc)
+        try:
+            raw_inds, ind_api_url = _fetch_sina_industry_fallback()
+            ind_source_name = "新浪财经行业板块实时成交额 (备用源)"
+            ind_status = "fallback"
+        except Exception as exc2:
+            warnings.append(f"行业成交额(东财+新浪)均抓取失败: {exc} / {exc2}")
+
+    if raw_inds:
+        top_industries = raw_inds[:10]
+        top1_1d = raw_inds[0]
+        with_5d = [x for x in raw_inds if x.share_5d_pct is not None]
+        top1_5d = max(with_5d, key=lambda x: x.share_5d_pct or 0.0) if with_5d else top1_1d
+        tmt_items = [x for x in raw_inds if x.is_tmt]
+        tmt_1d_share = round(sum(x.share_1d_pct for x in tmt_items), 2)
+        tmt_5d_vals = [x.share_5d_pct for x in tmt_items if x.share_5d_pct is not None]
+        has_exact_5d = len(with_5d) >= 3 and len(tmt_5d_vals) >= 3
+        top1_5d_val = top1_5d.share_5d_pct if top1_5d.share_5d_pct is not None else top1_1d.share_1d_pct
+        tmt_5d_val = round(sum(tmt_5d_vals), 2) if has_exact_5d else tmt_1d_share
+
+        metrics["sw1_top1_1d_share"] = MetricPoint(
+            metric_id="sw1_top1_1d_share", category="crowding",
+            name=f"最大单行业当日成交占比 ({top1_1d.name})",
+            value=top1_1d.share_1d_pct, unit="%", formatted_value=f"{top1_1d.name} {top1_1d.share_1d_pct:.2f}%",
+            status=ind_status,
+            evidence=SourceEvidence(
+                source_name=ind_source_name, source_url=top1_1d.source_url, api_url=ind_api_url,
+                as_of=latest_ind_date, fetched_at=fetched,
+                formula="最大单一行业当日成交额 / 全行业总成交额",
+                raw_excerpt=f"{top1_1d.name}={top1_1d.turnover_1d_yi:.1f}亿 ({top1_1d.share_1d_pct:.2f}%)",
+            ),
+        )
+        metrics["sw1_top1_5d_share"] = MetricPoint(
+            metric_id="sw1_top1_5d_share", category="crowding",
+            name=f"最大单行业成交占比 ({top1_5d.name}" + ("·5日" if top1_5d.share_5d_pct is not None else "·当日代理") + ")",
+            value=round(top1_5d_val, 2), unit="%", formatted_value=f"{top1_5d.name} {top1_5d_val:.2f}%",
+            status="live" if top1_5d.share_5d_pct is not None else "fallback",
+            evidence=SourceEvidence(
+                source_name=ind_source_name, source_url=top1_5d.source_url, api_url=ind_api_url,
+                as_of=latest_ind_date, fetched_at=fetched,
+                formula="最大单行业近5日累计成交额占比（备用源回退时采用最新单日行业占比代理）",
+                raw_excerpt=f"{top1_5d.name}={top1_5d_val:.2f}% | Top3: " + ", ".join(f"{x.name}({x.share_1d_pct:.1f}%)" for x in raw_inds[:3]),
+            ),
+        )
+        metrics["sw1_tmt_5d_share"] = MetricPoint(
+            metric_id="sw1_tmt_5d_share", category="crowding",
+            name="泛科技 TMT 成交占比" + (" (5日)" if has_exact_5d else " (当日代理)"),
+            value=tmt_5d_val, unit="%", formatted_value=f"{tmt_5d_val:.2f}%",
+            status="live" if has_exact_5d else "fallback",
+            evidence=SourceEvidence(
+                source_name=ind_source_name,
+                source_url="https://quote.eastmoney.com/center/boardlist.html#industry_board" if ind_status == "live" else "https://vip.stock.finance.sina.com.cn/mkt/#new_dzxx",
+                api_url=ind_api_url, as_of=latest_ind_date, fetched_at=fetched,
+                formula="电子+计算机+通信+传媒 泛科技板块合计成交占比（>40% 拥挤红灯）",
+                raw_excerpt=", ".join(f"{x.name} {x.share_1d_pct:.1f}%" for x in tmt_items[:5]),
+            ),
+        )
+
+    # 2) 热门主线相对 MA250 最大乖离率（优先腾讯日K线，零限流！）
+    bias_list: list[tuple[str, float, str, str, str]] = []
+    for tx_code, secid, label, page_url in HOT_MAINLINE_PROXIES:
+        try:
+            kl, kurl = _fetch_kline_resilient(tx_code=tx_code, secid=secid, limit=255)
+            closes = [x[1] for x in kl]
+            if len(closes) >= 200:
+                win = min(250, len(closes))
+                ma250 = sum(closes[-win:]) / win
+                if ma250 > 0:
+                    bias = round(((closes[-1] / ma250) - 1.0) * 100.0, 2)
+                    bias_list.append((label, bias, kl[-1][0], page_url, kurl))
+        except Exception as exc:
+            warnings.append(f"主线代理 {label} MA250 计算失败: {exc}")
+
+    if bias_list:
+        hottest = max(bias_list, key=lambda x: x[1])
+        metrics["hot_mainline_ma250_bias"] = MetricPoint(
+            metric_id="hot_mainline_ma250_bias", category="crowding",
+            name=f"热门主线相对 MA250 最大乖离率 ({hottest[0]})",
+            value=hottest[1], unit="%", formatted_value=f"{hottest[0]} {hottest[1]:+.2f}%", status="live",
+            evidence=SourceEvidence(
+                source_name="腾讯财经日K线 (热门主线监测池: 半导体ETF/通信ETF/5G/科创50)",
+                source_url=hottest[3], api_url=hottest[4], as_of=hottest[2], fetched_at=fetched,
+                formula="乖离率 = (最新收盘价 / 近250日均价 - 1) × 100%，取监测池最大值（>+40% 红灯）",
+                raw_excerpt=" | ".join(f"{x[0]} {x[1]:+.1f}%" for x in bias_list),
+            ),
+        )
+
+    # 3) 沪深全市场两融余额、占流通市值比 & 头部前50个股集中度
+    rzrq_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPTA_RZRQ_LSHJ",
+                "columns": "DIM_DATE,RZYE,RZYEZB,RZMRE,RZRQYE",
+                "pageNumber": "1",
+                "pageSize": "25",
+                "sortColumns": "DIM_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        rz_data = http_get_json(rzrq_url)
+        rz_rows = ((rz_data if isinstance(rz_data, dict) else {}).get("result") or {}).get("data") or []
+        if rz_rows:
+            latest_rz = rz_rows[0]
+            dt_rz = _fmt_date_ymd(str(latest_rz.get("DIM_DATE") or ""))
+            rzye_rmb = safe_float(latest_rz.get("RZYE"))
+            rzyezb = safe_float(latest_rz.get("RZYEZB"))
+            if rzye_rmb is not None:
+                rzye_yi = round(rzye_rmb / 1e8, 2)
+                margin_summary["latest_yi"] = rzye_yi
+                metrics["margin_balance_yi"] = MetricPoint(
+                    metric_id="margin_balance_yi", category="crowding", name="全市场融资余额",
+                    value=rzye_yi, unit="亿元", formatted_value=f"{rzye_yi:,.1f} 亿元", status="live",
+                    evidence=SourceEvidence(
+                        source_name="沪深交易所两融汇总 (东方财富数据中心)",
+                        source_url="https://data.eastmoney.com/rzrq/total.html", api_url=rzrq_url,
+                        as_of=dt_rz, fetched_at=fetched,
+                        formula="沪深两市融资余额合计 (RPTA_RZRQ_LSHJ.RZYE / 1e8)",
+                        raw_excerpt=f"DATE={dt_rz}, RZYE={rzye_yi:.2f}亿, 占流通市值={rzyezb}%",
+                    ),
+                )
+                if len(rz_rows) >= 6:
+                    prev5 = safe_float(rz_rows[5].get("RZYE"))
+                    if prev5 is not None:
+                        chg5_yi = round((rzye_rmb - prev5) / 1e8, 2)
+                        margin_summary["chg5_yi"] = chg5_yi
+                        metrics["margin_5d_chg_yi"] = MetricPoint(
+                            metric_id="margin_5d_chg_yi", category="sentiment", name="两融余额近 5 交易日净变动",
+                            value=chg5_yi, unit="亿元", formatted_value=f"{chg5_yi:+.1f} 亿元", status="live",
+                            evidence=SourceEvidence(
+                                source_name="沪深交易所两融汇总 (东方财富数据中心)",
+                                source_url="https://data.eastmoney.com/rzrq/total.html", api_url=rzrq_url,
+                                as_of=dt_rz, fetched_at=fetched,
+                                formula="最新融资余额 - 5个交易日前融资余额",
+                                raw_excerpt=f"{dt_rz} ({rzye_yi:.1f}亿) vs {_fmt_date_ymd(str(rz_rows[5].get('DIM_DATE') or ''))} ({prev5/1e8:.1f}亿)",
+                            ),
+                        )
+                if len(rz_rows) >= 21:
+                    prev20 = safe_float(rz_rows[20].get("RZYE"))
+                    if prev20 and prev20 > 0:
+                        chg20_pct = round(((rzye_rmb / prev20) - 1.0) * 100.0, 2)
+                        margin_summary["chg20_pct"] = chg20_pct
+                        metrics["margin_20d_chg_pct"] = MetricPoint(
+                            metric_id="margin_20d_chg_pct", category="sentiment", name="两融余额近 20 交易日增速",
+                            value=chg20_pct, unit="%", formatted_value=f"{chg20_pct:+.2f}%", status="live",
+                            evidence=SourceEvidence(
+                                source_name="沪深交易所两融汇总 (东方财富数据中心)",
+                                source_url="https://data.eastmoney.com/rzrq/total.html", api_url=rzrq_url,
+                                as_of=dt_rz, fetched_at=fetched,
+                                formula="(最新融资余额 / 20交易日前融资余额 - 1) × 100%",
+                                raw_excerpt=f"{rzye_yi:.1f}亿 vs {prev20/1e8:.1f}亿 ({chg20_pct:+.2f}%)",
+                            ),
+                        )
+            if rzyezb is not None:
+                metrics["margin_float_ratio"] = MetricPoint(
+                    metric_id="margin_float_ratio", category="crowding", name="融资余额占 A 股流通市值比",
+                    value=round(rzyezb, 2), unit="%", formatted_value=f"{rzyezb:.2f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="沪深交易所两融汇总 (东方财富数据中心)",
+                        source_url="https://data.eastmoney.com/rzrq/total.html", api_url=rzrq_url,
+                        as_of=dt_rz, fetched_at=fetched,
+                        formula="融资余额 / A股流通总市值 (RPTA_RZRQ_LSHJ.RZYEZB)",
+                        raw_excerpt=f"RZYEZB={rzyezb:.3f}%",
+                    ),
+                )
+            if rzye_rmb and rzye_rmb > 0:
+                gg_url = (
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+                    + urllib.parse.urlencode(
+                        {
+                            "reportName": "RPTA_WEB_RZRQ_GGMX",
+                            "columns": "DATE,SCODE,SECNAME,RZYE",
+                            "pageNumber": "1",
+                            "pageSize": "50",
+                            "sortColumns": "DATE,RZYE",
+                            "sortTypes": "-1,-1",
+                        }
+                    )
+                )
+                try:
+                    gg_data = http_get_json(gg_url)
+                    gg_rows = ((gg_data if isinstance(gg_data, dict) else {}).get("result") or {}).get("data") or []
+                    if gg_rows:
+                        top_dt = _fmt_date_ymd(str(gg_rows[0].get("DATE") or ""))
+                        same_day = [r for r in gg_rows if _fmt_date_ymd(str(r.get("DATE") or "")) == top_dt]
+                        top50_sum = sum(safe_float(r.get("RZYE")) or 0.0 for r in same_day)
+                        share50 = round((top50_sum / rzye_rmb) * 100.0, 2)
+                        top3 = ", ".join(
+                            f"{r.get('SECNAME')}({(safe_float(r.get('RZYE')) or 0)/1e8:.0f}亿)" for r in same_day[:3]
+                        )
+                        metrics["margin_top50_share"] = MetricPoint(
+                            metric_id="margin_top50_share", category="crowding",
+                            name="两融前 50 大个股占全市场融资余额比",
+                            value=share50, unit="%", formatted_value=f"{share50:.2f}%", status="live",
+                            evidence=SourceEvidence(
+                                source_name="沪深交易所两融个股明细 (东方财富数据中心)",
+                                source_url="https://data.eastmoney.com/rzrq/detail/all.html", api_url=gg_url,
+                                as_of=top_dt, fetched_at=fetched,
+                                formula="融资余额前50大个股合计 / 全市场融资余额",
+                                raw_excerpt=f"Top50合计={top50_sum/1e8:.1f}亿 ({share50:.2f}%) | Top3: {top3}",
+                            ),
+                        )
+                except Exception as exc:
+                    warnings.append(f"两融个股前50集中度获取失败: {exc}")
+    except Exception as exc:
+        warnings.append(f"两融汇总数据抓取失败: {exc}")
+
+    return top_industries, margin_summary
+
+
+def _fetch_sse_etf_shares_on_date(stat_date: str, codes: set[str]) -> tuple[dict[str, float], str]:
+    url = (
+        "https://query.sse.com.cn/commonQuery.do?"
+        + urllib.parse.urlencode(
+            {
+                "sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L",
+                "STAT_DATE": stat_date,
+                "pageHelp.pageSize": "1200",
+                "pageHelp.pageNo": "1",
+            }
+        )
+    )
+    data = http_get_json(url, headers=SSE_HEADERS, timeout=15)
+    rows = (data if isinstance(data, dict) else {}).get("result") or []
+    found: dict[str, float] = {}
+    for row in rows:
+        code = str(row.get("SEC_CODE") or "").strip()
+        if code in codes:
+            vol = safe_float(row.get("TOT_VOL"))
+            if vol is not None:
+                found[code] = vol
+    return found, url
+
+
+def _fetch_szse_etf_share_latest(code: str) -> tuple[float | None, str, str]:
+    url = (
+        "https://www.szse.cn/api/report/ShowReport/data?"
+        + urllib.parse.urlencode(
+            {
+                "SHOWTYPE": "JSON",
+                "CATALOGID": "1945",
+                "TABKEY": "tab1",
+                "txtQueryKeyAndJC": code,
+            }
+        )
+    )
+    try:
+        data = http_get_json(url, headers=SZSE_HEADERS, timeout=12)
+        if isinstance(data, list) and data:
+            sub_dt = str((data[0].get("metadata") or {}).get("subname") or "").strip()
+            for row in data[0].get("data") or []:
+                if code in str(row.get("sys_key") or ""):
+                    dqgm = safe_float(row.get("dqgm"))
+                    if dqgm is not None:
+                        return dqgm, sub_dt or datetime.now(LOCAL_TZ).strftime("%Y-%m-%d"), url
+    except Exception as exc:
+        LOGGER.warning("SZSE official share fetch failed for %s: %s", code, exc)
+    return None, "", url
+
+
+def collect_national_team_etf_metrics(
+    metrics: dict[str, MetricPoint],
+    trading_dates: list[str],
+    storage,
+    warnings: list[str],
+) -> list[EtfFlowItem]:
+    """维度③ / 逃顶②：核心 6 只国家队宽基 ETF 官方份额净申赎（腾讯日K线定价 + 上交所/深交所官方份额）。"""
+    fetched = _now_str()
+    sse_codes = {e["code"] for e in CORE_NATIONAL_TEAM_ETFS if e["exchange"] == "SSE"}
+    etf_items: list[EtfFlowItem] = []
+
+    # 1) 优先通过腾讯日K线获取 6 只 ETF 近 40 日价格与成交额（零限流！）
+    etf_klines: dict[str, list[tuple[str, float, float]]] = {}
+    for cfg in CORE_NATIONAL_TEAM_ETFS:
+        try:
+            kl, _ = _fetch_kline_resilient(tx_code=cfg["tx"], secid=cfg["secid"], limit=40)
+            etf_klines[cfg["code"]] = kl
+        except Exception as exc:
+            warnings.append(f"ETF {cfg['code']} K线获取失败: {exc}")
+
+    # 额外用腾讯快照兜底最新价，确保价格绝不为 0
+    tx_etf_snaps: dict[str, dict] = {}
+    try:
+        tx_etf_snaps, _ = _fetch_tencent_snapshots([c["tx"] for c in CORE_NATIONAL_TEAM_ETFS])
+    except Exception:
+        pass
+
+    ref_dates = [r[0] for r in etf_klines.get("510300", [])] or trading_dates
+    if not ref_dates:
+        today = datetime.now(LOCAL_TZ)
+        ref_dates = [(today - timedelta(days=d)).strftime("%Y-%m-%d") for d in range(45, -1, -1)]
+
+    sse_latest_date = ""
+    sse_latest_map: dict[str, float] = {}
+    sse_latest_url = ""
+    latest_idx = len(ref_dates) - 1
+    for back in range(0, min(5, len(ref_dates))):
+        cand_idx = len(ref_dates) - 1 - back
+        cand_dt = ref_dates[cand_idx]
+        try:
+            found, u = _fetch_sse_etf_shares_on_date(cand_dt, sse_codes)
+            if len(found) >= 4:
+                sse_latest_date = cand_dt
+                sse_latest_map = found
+                sse_latest_url = u
+                latest_idx = cand_idx
+                break
+        except Exception as exc:
+            warnings.append(f"上交所 ETF 份额接口 ({cand_dt}) 查询异常: {exc}")
+
+    sse_hist_maps: dict[str, tuple[str, dict[str, float]]] = {}
+    for label, offset in (("2w", 10), ("4w", 20), ("6w", 30)):
+        if not sse_latest_date:
+            continue
+        target_idx = max(0, latest_idx - offset)
+        for shift in (0, -1, 1, -2):
+            idx = target_idx + shift
+            if 0 <= idx < latest_idx:
+                dt = ref_dates[idx]
+                try:
+                    found, _ = _fetch_sse_etf_shares_on_date(dt, sse_codes)
+                    if len(found) >= 4:
+                        sse_hist_maps[label] = (dt, found)
+                        break
+                except Exception:
+                    continue
+
+    def _avg_price_between(code: str, tx_code: str, start_dt: str, end_dt: str) -> float | None:
+        kl = etf_klines.get(code) or []
+        sub = [r[1] for r in kl if start_dt <= r[0] <= end_dt and r[1] > 0]
+        if sub:
+            return sum(sub) / len(sub)
+        if kl and kl[-1][1] > 0:
+            return kl[-1][1]
+        snap = tx_etf_snaps.get(tx_code)
+        return snap["price"] if snap and snap["price"] > 0 else None
+
+    def _vol_spike(code: str) -> float | None:
+        kl = etf_klines.get(code) or []
+        if len(kl) < 20:
+            return None
+        avg5 = sum(r[2] for r in kl[-5:]) / 5.0
+        avg20 = sum(r[2] for r in kl[-20:]) / 20.0
+        return round(avg5 / avg20, 2) if avg20 > 0 else None
+
+    total_2w_yi = total_4w_yi = total_6w_yi = 0.0
+    has_2w = has_4w = has_6w = False
+    spike_vals: list[float] = []
+
+    for cfg in CORE_NATIONAL_TEAM_ETFS:
+        code = cfg["code"]
+        tx_code = cfg["tx"]
+        kl = etf_klines.get(code) or []
+        snap = tx_etf_snaps.get(tx_code)
+        latest_price = kl[-1][1] if kl else (snap["price"] if snap else 0.0)
+        spike = _vol_spike(code)
+        if spike is not None:
+            spike_vals.append(spike)
+
+        if cfg["exchange"] == "SSE":
+            sh_now = sse_latest_map.get(code)
+            if sh_now is None:
+                continue
+            if storage is not None and sse_latest_date and latest_price > 0:
+                storage.save_etf_share(sse_latest_date, code, sh_now, latest_price)
+
+            d2 = f2 = d4 = f4 = d6 = f6 = None
+            if "2w" in sse_hist_maps and code in sse_hist_maps["2w"][1]:
+                dt2, m2 = sse_hist_maps["2w"]
+                px = _avg_price_between(code, tx_code, dt2, sse_latest_date)
+                if px and px > 0:
+                    d2 = round(sh_now - m2[code], 2)
+                    f2 = round(d2 * px / 10000.0, 2)
+                    total_2w_yi += f2
+                    has_2w = True
+            if "4w" in sse_hist_maps and code in sse_hist_maps["4w"][1]:
+                dt4, m4 = sse_hist_maps["4w"]
+                px = _avg_price_between(code, tx_code, dt4, sse_latest_date)
+                if px and px > 0:
+                    d4 = round(sh_now - m4[code], 2)
+                    f4 = round(d4 * px / 10000.0, 2)
+                    total_4w_yi += f4
+                    has_4w = True
+            if "6w" in sse_hist_maps and code in sse_hist_maps["6w"][1]:
+                dt6, m6 = sse_hist_maps["6w"]
+                px = _avg_price_between(code, tx_code, dt6, sse_latest_date)
+                if px and px > 0:
+                    d6 = round(sh_now - m6[code], 2)
+                    f6 = round(d6 * px / 10000.0, 2)
+                    total_6w_yi += f6
+                    has_6w = True
+
+            etf_items.append(
+                EtfFlowItem(
+                    code=code, name=cfg["name"], exchange="SSE", price=round(latest_price, 3),
+                    latest_date=sse_latest_date, latest_shares_wan=round(sh_now, 2),
+                    delta_2w_wan=d2, flow_2w_yi=f2, delta_4w_wan=d4, flow_4w_yi=f4, delta_6w_wan=d6, flow_6w_yi=f6,
+                    vol_spike_ratio=spike, basis_note="上交所官方日度ETF份额历史直算",
+                    source_url="https://www.sse.com.cn/market/funddata/volumn/etfvolumn/", api_url=sse_latest_url,
+                )
+            )
+        else:
+            sh_now, sz_date, sz_url = _fetch_szse_etf_share_latest(code)
+            if sh_now is None:
+                continue
+            if storage is not None and sz_date and latest_price > 0:
+                storage.save_etf_share(sz_date, code, sh_now, latest_price)
+
+            d2 = f2 = d4 = f4 = d6 = f6 = None
+            basis = "深交所官方最新规模(本地SQLite累计追踪中)"
+            if storage is not None and sz_date:
+                for label, days_back in (("2w", 14), ("4w", 28), ("6w", 42)):
+                    hist = storage.get_etf_share_near(code, sz_date, days_back)
+                    if hist is not None:
+                        hist_dt, hist_sh = hist
+                        px = _avg_price_between(code, tx_code, hist_dt, sz_date)
+                        if px and px > 0:
+                            delta = round(sh_now - hist_sh, 2)
+                            flow = round(delta * px / 10000.0, 2)
+                            if label == "2w":
+                                d2, f2 = delta, flow
+                                total_2w_yi += flow
+                                has_2w = True
+                            elif label == "4w":
+                                d4, f4 = delta, flow
+                                total_4w_yi += flow
+                                has_4w = True
+                            elif label == "6w":
+                                d6, f6 = delta, flow
+                                total_6w_yi += flow
+                                has_6w = True
+                            basis = "深交所官方规模 + 本地SQLite历史留痕计算"
+
+            etf_items.append(
+                EtfFlowItem(
+                    code=code, name=cfg["name"], exchange="SZSE", price=round(latest_price, 3),
+                    latest_date=sz_date, latest_shares_wan=round(sh_now, 2),
+                    delta_2w_wan=d2, flow_2w_yi=f2, delta_4w_wan=d4, flow_4w_yi=f4, delta_6w_wan=d6, flow_6w_yi=f6,
+                    vol_spike_ratio=spike, basis_note=basis,
+                    source_url="https://www.szse.cn/market/product/list/etfList/index.html", api_url=sz_url,
+                )
+            )
+
+    dt2_str = sse_hist_maps["2w"][0] if "2w" in sse_hist_maps else "-"
+    dt4_str = sse_hist_maps["4w"][0] if "4w" in sse_hist_maps else "-"
+    dt6_str = sse_hist_maps["6w"][0] if "6w" in sse_hist_maps else "-"
+
+    for mid, mname, ok, val, win_desc in (
+        ("nt_flow_2w_yi", "国家队核心宽基ETF 近2周估算净申赎", has_2w, round(total_2w_yi, 1), f"{dt2_str} → {sse_latest_date}"),
+        ("nt_flow_4w_yi", "国家队核心宽基ETF 近4周估算净申赎", has_4w, round(total_4w_yi, 1), f"{dt4_str} → {sse_latest_date}"),
+        ("nt_flow_6w_yi", "国家队核心宽基ETF 近6周估算净申赎", has_6w, round(total_6w_yi, 1), f"{dt6_str} → {sse_latest_date}"),
+    ):
+        if ok:
+            metrics[mid] = MetricPoint(
+                metric_id=mid, category="national_team", name=mname,
+                value=val, unit="亿元", formatted_value=f"{val:+.1f} 亿元", status="live",
+                evidence=SourceEvidence(
+                    source_name="上交所官方 ETF 每日规模公告 (5大沪市核心ETF + 159915追踪)",
+                    source_url="https://www.sse.com.cn/market/funddata/volumn/etfvolumn/",
+                    api_url=sse_latest_url, as_of=sse_latest_date, fetched_at=fetched,
+                    formula="Σ (各ETF期末份额 - 期初份额) × 区间日均价 / 10000（覆盖 510300/510310/510330/510050/588000 及有历史记录的 159915）",
+                    raw_excerpt=f"区间 {win_desc} | 估算合计 {val:+.1f}亿元",
+                ),
+            )
+        else:
+            metrics[mid] = _make_unavailable(
+                mid, "national_team", mname, "上交所/深交所 ETF 规模公告",
+                "https://www.sse.com.cn/market/funddata/volumn/etfvolumn/", sse_latest_url,
+                "未能获取交易所历史ETF份额或价格",
+            )
+
+    if spike_vals:
+        avg_spike = round(sum(spike_vals) / len(spike_vals), 2)
+        metrics["nt_vol_spike_ratio"] = MetricPoint(
+            metric_id="nt_vol_spike_ratio", category="national_team",
+            name="核心6只宽基ETF 近5日/20日成交额放大倍数",
+            value=avg_spike, unit="x", formatted_value=f"{avg_spike:.2f}x", status="live",
+            evidence=SourceEvidence(
+                source_name="腾讯财经 6只核心ETF日K线量能",
+                source_url="https://quote.eastmoney.com/sh510300.html",
+                api_url="https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh510300,day,,,40,qfq",
+                as_of=sse_latest_date or datetime.now(LOCAL_TZ).strftime("%Y-%m-%d"), fetched_at=fetched,
+                formula="6只核心ETF各自(近5日日均成交额 / 近20日日均成交额)的算术均值",
+                raw_excerpt=", ".join(f"{e.code}={e.vol_spike_ratio:.2f}x" for e in etf_items if e.vol_spike_ratio is not None),
+            ),
+        )
+
+    return etf_items
+
+
+def collect_sentiment_metrics(
+    metrics: dict[str, MetricPoint],
+    klines_cache: dict[str, list[tuple[str, float, float]]],
+    margin_summary: dict[str, float],
+    warnings: list[str],
+) -> float | None:
+    """维度④ / 逃顶⑤：基于中证全指官方 250 日成交额序列 + 小盘vs红利超额收益 + 两融增速构建透明情绪温度计。"""
+    fetched = _now_str()
+    total_5d_turnover_yi: float | None = None
+    pct_250: float | None = None
+    ratio_60: float | None = None
+    latest_dt = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    turn_api_url = ""
+
+    # 1) 全A（中证全指 000985）近 250 交易日官方成交额序列（CSIndex 单次请求，100%官方零限流！）
+    try:
+        rows_985, turn_api_url = _fetch_csindex_perf_history("000985", days=420)
+        turnovers_yi = [
+            (_fmt_date_ymd(str(r.get("tradeDate") or "")), float(r["tradingValue"]))
+            for r in rows_985
+            if safe_float(r.get("tradingValue")) and float(r["tradingValue"]) > 0
+        ]
+        if len(turnovers_yi) >= 20:
+            latest_dt = turnovers_yi[-1][0]
+            vals = [x[1] for x in turnovers_yi]
+            t_1d_yi = round(vals[-1], 1)
+            last5 = vals[-5:]
+            total_5d_turnover_yi = sum(last5)
+            t_5d_yi = round(total_5d_turnover_yi / len(last5), 1)
+            win250 = vals[-min(250, len(vals)):]
+            pct_250 = round((sum(1 for x in win250 if x <= t_5d_yi) / len(win250)) * 100.0, 1)
+            win60 = vals[-min(60, len(vals)):]
+            avg60 = sum(win60) / len(win60)
+            ratio_60 = round(t_5d_yi / avg60, 2) if avg60 > 0 else 1.0
+
+            metrics["ashare_turnover_1d_yi"] = MetricPoint(
+                metric_id="ashare_turnover_1d_yi", category="sentiment", name="全A (中证全指 000985) 最新成交额",
+                value=t_1d_yi, unit="亿元", formatted_value=f"{t_1d_yi:,.1f} 亿元", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方行情 (000985 中证全指)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                    api_url=turn_api_url, as_of=latest_dt, fetched_at=fetched,
+                    formula="中证全指成分股(覆盖全A)每日总成交金额 tradingValue（亿元）",
+                    raw_excerpt=f"Date={latest_dt}, tradingValue={t_1d_yi:,.1f}亿",
+                ),
+            )
+            metrics["ashare_turnover_5d_yi"] = MetricPoint(
+                metric_id="ashare_turnover_5d_yi", category="sentiment", name="全A 近 5 日日均成交额",
+                value=t_5d_yi, unit="亿元", formatted_value=f"{t_5d_yi:,.1f} 亿元", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方行情 (000985 近5交易日)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                    api_url=turn_api_url, as_of=latest_dt, fetched_at=fetched,
+                    formula="中证全指最近5个交易日成交额算术均值",
+                    raw_excerpt=f"5日日均={t_5d_yi:,.1f}亿 | 60日均量={avg60:,.1f}亿",
+                ),
+            )
+            metrics["ashare_turnover_250d_pct"] = MetricPoint(
+                metric_id="ashare_turnover_250d_pct", category="sentiment", name="全A 5日均量近 250 日历史分位",
+                value=pct_250, unit="%", formatted_value=f"{pct_250:.1f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方 000985 近250日序列",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                    api_url=turn_api_url, as_of=latest_dt, fetched_at=fetched,
+                    formula="全A近5日日均成交额在近250个交易日中的百分位（≤25% 为阶段地量）",
+                    raw_excerpt=f"250日分位={pct_250:.1f}% (n={len(win250)})",
+                ),
+            )
+            metrics["ashare_turnover_vs_60d"] = MetricPoint(
+                metric_id="ashare_turnover_vs_60d", category="sentiment", name="全A 5日均量 / 60日均量比",
+                value=ratio_60, unit="x", formatted_value=f"{ratio_60:.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方 000985 近60日序列",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                    api_url=turn_api_url, as_of=latest_dt, fetched_at=fetched,
+                    formula="近5日日均成交额 / 近60日日均成交额（<0.80 缩量冷却，>1.30 放量亢奋）",
+                    raw_excerpt=f"{t_5d_yi:,.1f}亿 / {avg60:,.1f}亿 = {ratio_60:.2f}x",
+                ),
+            )
+    except Exception as exc:
+        warnings.append(f"全A 250日成交额序列 (CSIndex 000985) 获取失败: {exc}")
+
+    # 2) 全A 涨跌家数广度（东财可用时顺带抓，失败不阻断情绪计算）
+    try:
+        br_map, br_url = _fetch_eastmoney_ulist(["1.000001", "0.399001", "0.899050"], fields="f12,f13,f14,f104,f105,f106")
+        ups = sum(int(safe_float(r.get("f104")) or 0) for r in br_map.values())
+        downs = sum(int(safe_float(r.get("f105")) or 0) for r in br_map.values())
+        flats = sum(int(safe_float(r.get("f106")) or 0) for r in br_map.values())
+        if ups + downs + flats > 0:
+            up_ratio = round((ups / (ups + downs + flats)) * 100.0, 1)
+            metrics["market_up_ratio"] = MetricPoint(
+                metric_id="market_up_ratio", category="sentiment", name="全A 当日上涨家数占比",
+                value=up_ratio, unit="%", formatted_value=f"{up_ratio:.1f}% ({ups}涨/{downs}跌)", status="live",
+                evidence=SourceEvidence(
+                    source_name="东方财富沪深北市场涨跌家数实时统计",
+                    source_url="https://quote.eastmoney.com/center/", api_url=br_url,
+                    as_of=datetime.now(LOCAL_TZ).strftime("%Y-%m-%d"), fetched_at=fetched,
+                    formula="沪+深+北 上涨家数 / (上涨 + 下跌 + 平盘)",
+                    raw_excerpt=f"上涨={ups}, 下跌={downs}, 平盘={flats}",
+                ),
+            )
+    except Exception:
+        pass
+
+    # 3) 中证1000 vs 红利低波/中证红利 20日超额收益（来自腾讯日K线缓存）
+    spread_20d: float | None = None
+    kl_1000 = klines_cache.get("1.000852")
+    kl_div = klines_cache.get("1.512890") or klines_cache.get("1.000922")
+    if kl_1000 and kl_div and len(kl_1000) >= 21 and len(kl_div) >= 21:
+        r_1000 = ((kl_1000[-1][1] / kl_1000[-21][1]) - 1.0) * 100.0
+        r_div = ((kl_div[-1][1] / kl_div[-21][1]) - 1.0) * 100.0
+        spread_20d = round(r_1000 - r_div, 2)
+        metrics["small_vs_div_20d_spread"] = MetricPoint(
+            metric_id="small_vs_div_20d_spread", category="sentiment",
+            name="中证1000 − 红利低波 近20日超额收益",
+            value=spread_20d, unit="pct", formatted_value=f"{spread_20d:+.2f} pct", status="live",
+            evidence=SourceEvidence(
+                source_name="腾讯财经日K线 (000852 中证1000 vs 红利低波)",
+                source_url="https://quote.eastmoney.com/zs000852.html",
+                api_url="https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000852,day,,,260,qfq",
+                as_of=kl_1000[-1][0], fetched_at=fetched,
+                formula="中证1000近20日涨跌幅 - 红利低波近20日涨跌幅（正值极大代表小微盘题材狂热拷打红利）",
+                raw_excerpt=f"中证1000 20日={r_1000:+.2f}%, 红利 20日={r_div:+.2f}%",
+            ),
+        )
+
+    # 4) 综合情绪温度计 [-1.5, +1.5]
+    components: list[tuple[str, float, float]] = []
+    if pct_250 is not None:
+        components.append(("成交250日分位", max(-1.5, min(1.5, ((pct_250 - 50.0) / 50.0) * 1.5)), 0.35))
+    if ratio_60 is not None:
+        components.append(("5日/60日量比", max(-1.5, min(1.5, (ratio_60 - 1.0) * 3.0)), 0.25))
+    if "chg20_pct" in margin_summary:
+        components.append(("两融20日增速", max(-1.5, min(1.5, margin_summary["chg20_pct"] / 4.0)), 0.20))
+    if spread_20d is not None:
+        components.append(("小盘vs红利20日差", max(-1.5, min(1.5, spread_20d / 8.0)), 0.20))
+
+    if components:
+        w_sum = sum(w for _, _, w in components)
+        sent_val = round(sum(v * w for _, v, w in components) / w_sum, 2)
+        metrics["sentiment_index"] = MetricPoint(
+            metric_id="sentiment_index", category="sentiment",
+            name="A股高频情绪温度计 (代理区间 -1.5 ~ +1.5)",
+            value=sent_val, unit="", formatted_value=f"{sent_val:+.2f}", status="live",
+            evidence=SourceEvidence(
+                source_name="多维量价情绪合成代理 (CSIndex全A成交+两融+小盘/红利差)",
+                source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985",
+                api_url=turn_api_url, as_of=latest_dt, fetched_at=fetched,
+                formula="0.35×成交250日分位 + 0.25×(5日/60日量比) + 0.20×两融20日增速 + 0.20×(中证1000-红利20日差)；≤-0.8 冰点，≥+0.8 过热",
+                raw_excerpt=" | ".join(f"{n}={v:+.2f}(权{int(w*100)}%)" for n, v, w in components),
+            ),
+        )
+
+    return total_5d_turnover_yi
+
+
+def collect_liquidity_and_hk_metrics(
+    metrics: dict[str, MetricPoint],
+    treasury_rows: list[dict],
+    danjuan_map: dict[str, dict],
+    warnings: list[str],
+) -> None:
+    """维度⑤ / 逃顶④ / 港股狙击开关：美债10Y、原油、DXY、USDCNH、AH溢价、南向资金、HIBOR、SHIBOR、M1-M2。"""
+    fetched = _now_str()
+    today_s = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+
+    # 1) 美国 10 年期国债收益率
+    us10y: float | None = None
+    us10y_date = ""
+    for r in treasury_rows:
+        val = safe_float(r.get("EMG00001310"))
+        if val is not None:
+            us10y = val
+            us10y_date = _fmt_date_ymd(str(r.get("SOLAR_DATE") or ""))
+            break
+    if us10y is not None:
+        metrics["us10y_yield"] = MetricPoint(
+            metric_id="us10y_yield", category="liquidity", name="美国 10 年期国债收益率",
+            value=round(us10y, 2), unit="%", formatted_value=f"{us10y:.2f}%", status="live",
+            evidence=SourceEvidence(
+                source_name="美国财政部 / 东方财富中美收益率表 (RPTA_WEB_TREASURYYIELD)",
+                source_url="https://data.eastmoney.com/cjsj/zgzs.html",
+                api_url="https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_WEB_TREASURYYIELD&pageSize=5&sortColumns=SOLAR_DATE&sortTypes=-1",
+                as_of=us10y_date, fetched_at=fetched,
+                formula="美国 10 年期国债收益率 (EMG00001310)",
+                raw_excerpt=f"Date={us10y_date}, US10Y={us10y:.2f}%",
+            ),
+        )
+    else:
+        try:
+            rows, yp, _, yurl = _fetch_yahoo_chart("^TNX", range_str="1mo")
+            if yp is not None:
+                metrics["us10y_yield"] = MetricPoint(
+                    metric_id="us10y_yield", category="liquidity", name="美国 10 年期国债收益率",
+                    value=round(yp, 2), unit="%", formatted_value=f"{yp:.2f}%", status="fallback",
+                    evidence=SourceEvidence(
+                        source_name="Yahoo Finance (^TNX 备用源)",
+                        source_url="https://finance.yahoo.com/quote/%5ETNX/", api_url=yurl,
+                        as_of=rows[-1][0] if rows else today_s, fetched_at=fetched,
+                        formula="CBOE 10Y Treasury Yield Index (^TNX)", raw_excerpt=f"^TNX={yp:.3f}%",
+                    ),
+                )
+        except Exception as exc:
+            warnings.append(f"美债10Y收益率获取失败: {exc}")
+
+    # 2) Yahoo Finance 全球关键宏微观变量（布伦特原油 / 美元指数 DXY / 离岸人民币 USDCNH）
+    for ysym, mid, mname, unit, fmt_fn, page_url, formula in (
+        ("BZ=F", "brent_oil", "布伦特原油期货价格", "美元/桶", lambda v: f"${v:.2f}/桶",
+         "https://finance.yahoo.com/quote/BZ%3DF/", "ICE Brent 原油期货价格（>95美元通胀逆风，<80美元分母松绑）"),
+        ("DX-Y.NYB", "dxy_index", "美元指数 (DXY)", "", lambda v: f"{v:.2f}",
+         "https://finance.yahoo.com/quote/DX-Y.NYB/", "ICE 美元指数 DXY（衡量离岸美元松紧）"),
+        ("CNH=X", "usdcnh", "美元兑离岸人民币 (USDCNH)", "", lambda v: f"{v:.4f}",
+         "https://finance.yahoo.com/quote/CNH%3DX/", "美元兑离岸人民币即期汇率"),
+    ):
+        try:
+            rows, lp, chg, yurl = _fetch_yahoo_chart(ysym, range_str="1mo")
+            if lp is not None:
+                dt = rows[-1][0] if rows else today_s
+                metrics[mid] = MetricPoint(
+                    metric_id=mid, category="liquidity", name=mname,
+                    value=round(lp, 4 if mid == "usdcnh" else 2), unit=unit, formatted_value=fmt_fn(lp),
+                    status="live",
+                    evidence=SourceEvidence(
+                        source_name=f"Yahoo Finance ({ysym})", source_url=page_url, api_url=yurl,
+                        as_of=dt, fetched_at=fetched, formula=formula,
+                        raw_excerpt=f"{ysym}={fmt_fn(lp)}" + (f" (日涨跌 {chg:+.2f}%)" if chg is not None else ""),
+                    ),
+                )
+        except Exception as exc:
+            warnings.append(f"Yahoo {mname}({ysym}) 获取失败: {exc}")
+
+    # 3) 离岸美股中概 ETF (FXI / KWEB / ASHR) 近 20 日均涨幅
+    off_chgs: list[tuple[str, float]] = []
+    off_dt = today_s
+    off_api = ""
+    for sym in ("FXI", "KWEB", "ASHR"):
+        try:
+            rows, _, _, yurl = _fetch_yahoo_chart(sym, range_str="3mo")
+            if not off_api:
+                off_api = yurl
+            if len(rows) >= 21 and rows[-21][1] > 0:
+                c20 = round(((rows[-1][1] / rows[-21][1]) - 1.0) * 100.0, 2)
+                off_chgs.append((sym, c20))
+                off_dt = rows[-1][0]
+        except Exception as exc:
+            warnings.append(f"离岸中概ETF {sym} 获取失败: {exc}")
+    if off_chgs:
+        avg_off = round(sum(x[1] for x in off_chgs) / len(off_chgs), 2)
+        metrics["offshore_etf_20d_chg"] = MetricPoint(
+            metric_id="offshore_etf_20d_chg", category="liquidity",
+            name="离岸美股中概ETF (FXI/KWEB/ASHR) 近20日均涨跌",
+            value=avg_off, unit="%", formatted_value=f"{avg_off:+.2f}%", status="live",
+            evidence=SourceEvidence(
+                source_name="Yahoo Finance 离岸中概ETF (FXI / KWEB / ASHR)",
+                source_url="https://finance.yahoo.com/quote/FXI/", api_url=off_api,
+                as_of=off_dt, fetched_at=fetched,
+                formula="FXI、KWEB、ASHR 三只离岸旗舰ETF近20交易日涨跌幅均值（外资风险偏好高频代理）",
+                raw_excerpt=" | ".join(f"{k} {v:+.2f}%" for k, v in off_chgs),
+            ),
+        )
+
+    # 4) 恒生 AH 股溢价指数（新浪财经 rt_hkHSAHP 主源，零限流！）
+    sina_ah_url = "https://hq.sinajs.cn/list=rt_hkHSAHP"
+    try:
+        raw_ah = http_get_text(sina_ah_url, headers=SINA_HEADERS, encoding="gbk", timeout=8, retries=2)
+        m = re.search(r'"([^"]+)"', raw_ah)
+        if m:
+            parts = m.group(1).split(",")
+            ah_val = safe_float(parts[6]) if len(parts) > 6 else None
+            ah_dt = parts[17].replace("/", "-") if len(parts) > 17 and parts[17] else today_s
+            ah_pct = safe_float(parts[8]) if len(parts) > 8 else None
+            if ah_val is not None and ah_val > 50:
+                metrics["hsahp_index"] = MetricPoint(
+                    metric_id="hsahp_index", category="hk_switch", name="恒生沪深港通 AH 股溢价指数",
+                    value=round(ah_val, 2), unit="点", formatted_value=f"{ah_val:.2f}", status="live",
+                    evidence=SourceEvidence(
+                        source_name="新浪财经港股实时行情 (rt_hkHSAHP)",
+                        source_url="https://stock.finance.sina.com.cn/hkstock/quotes/HSAHP.html",
+                        api_url=sina_ah_url, as_of=ah_dt, fetched_at=fetched,
+                        formula="恒生沪深港通AH股溢价指数（突破 150 触发港股极值狙击开关）",
+                        raw_excerpt=f"HSAHP={ah_val:.2f}" + (f" (日涨跌 {ah_pct:+.2f}%)" if ah_pct is not None else ""),
+                    ),
+                )
+    except Exception as exc:
+        warnings.append(f"恒生 AH 溢价指数获取失败: {exc}")
+
+    # 5) SHIBOR 隔夜利率
+    shibor_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_IMP_INTRESTRATEN",
+                "columns": "REPORT_DATE,MARKET,REPORT_PERIOD,IR_RATE",
+                "filter": '(MARKET_CODE="001")(INDICATOR_ID="001")',
+                "pageNumber": "1",
+                "pageSize": "3",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        sh_data = http_get_json(shibor_url)
+        sh_rows = ((sh_data if isinstance(sh_data, dict) else {}).get("result") or {}).get("data") or []
+        if sh_rows and safe_float(sh_rows[0].get("IR_RATE")) is not None:
+            rate = float(sh_rows[0]["IR_RATE"])
+            dt = _fmt_date_ymd(str(sh_rows[0].get("REPORT_DATE") or ""))
+            metrics["shibor_on"] = MetricPoint(
+                metric_id="shibor_on", category="liquidity", name="SHIBOR 隔夜利率 (O/N)",
+                value=round(rate, 3), unit="%", formatted_value=f"{rate:.3f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="全国银行间同业拆借中心 / 东方财富 SHIBOR",
+                    source_url="https://www.shibor.org/", api_url=shibor_url,
+                    as_of=dt, fetched_at=fetched,
+                    formula="上海银行间同业拆放隔夜利率 (国内银行间资金松紧温度计)",
+                    raw_excerpt=f"Date={dt}, SHIBOR O/N={rate:.3f}%",
+                ),
+            )
+    except Exception as exc:
+        warnings.append(f"SHIBOR 隔夜利率获取失败: {exc}")
+
+    # 6) 香港金管局 (HKMA) 官方 1M HIBOR
+    hkma_url = "https://api.hkma.gov.hk/public/market-data-and-statistics/monthly-statistical-bulletin/er-ir/hk-interbank-ir-daily?pagesize=5"
+    try:
+        hk_data = http_get_json(hkma_url, timeout=12)
+        recs = ((hk_data if isinstance(hk_data, dict) else {}).get("result") or {}).get("records") or []
+        for rec in recs:
+            h1m = safe_float(rec.get("ir_1m"))
+            if h1m is not None:
+                dt = str(rec.get("end_of_day") or "")
+                metrics["hibor_1m"] = MetricPoint(
+                    metric_id="hibor_1m", category="hk_switch", name="香港 1 个月期 HIBOR",
+                    value=round(h1m, 3), unit="%", formatted_value=f"{h1m:.3f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="香港金融管理局官方开放数据 API (HKMA)",
+                        source_url="https://www.hkma.gov.hk/eng/data-publications-and-research/data-and-statistics/monthly-statistical-bulletin/",
+                        api_url=hkma_url, as_of=dt, fetched_at=fetched,
+                        formula="HKMA 每日银行同业拆息 1M HIBOR (离岸港元/美元流动性温度计)",
+                        raw_excerpt=f"end_of_day={dt}, ir_1m={h1m:.4f}%",
+                    ),
+                )
+                break
+    except Exception as exc:
+        warnings.append(f"HKMA 1M HIBOR 获取失败: {exc}")
+
+    # 7) 中国月度 M1 / M2 同比及剪刀差
+    m_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_ECONOMY_CURRENCY_SUPPLY",
+                "columns": "REPORT_DATE,TIME,BASIC_CURRENCY_SAME,CURRENCY_SAME",
+                "pageNumber": "1",
+                "pageSize": "3",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        m_data = http_get_json(m_url)
+        m_rows = ((m_data if isinstance(m_data, dict) else {}).get("result") or {}).get("data") or []
+        if m_rows:
+            r0 = m_rows[0]
+            period = str(r0.get("TIME") or _fmt_date_ymd(str(r0.get("REPORT_DATE") or "")))
+            m2 = safe_float(r0.get("BASIC_CURRENCY_SAME"))
+            m1 = safe_float(r0.get("CURRENCY_SAME"))
+            if m1 is not None and m2 is not None:
+                scissors = round(m1 - m2, 2)
+                for mid, mname, val, unit, fmt, formula in (
+                    ("m1_yoy", "中国 M1 同比增速", round(m1, 2), "%", f"{m1:+.1f}%", "狭义货币 M1 同比增长率"),
+                    ("m2_yoy", "中国 M2 同比增速", round(m2, 2), "%", f"{m2:+.1f}%", "广义货币 M2 同比增长率"),
+                    ("m1_m2_scissors", "中国 M1 − M2 剪刀差", scissors, "pct", f"{scissors:+.2f} pct", "M1 同比 - M2 同比（衡量实体资金活化度）"),
+                ):
+                    metrics[mid] = MetricPoint(
+                        metric_id=mid, category="liquidity", name=mname, value=val, unit=unit, formatted_value=fmt,
+                        status="live",
+                        evidence=SourceEvidence(
+                            source_name="中国人民银行 / 东方财富货币供应量",
+                            source_url="https://data.eastmoney.com/cjsj/hbgyl.html", api_url=m_url,
+                            as_of=period, fetched_at=fetched, formula=formula,
+                            raw_excerpt=f"{period}: M1={m1:.1f}%, M2={m2:.1f}%, 剪刀差={scissors:+.2f}pct",
+                        ),
+                    )
+    except Exception as exc:
+        warnings.append(f"M1/M2 货币供应量抓取失败: {exc}")
+
+    # 8) 恒生指数 & 恒生科技 PE-TTM
+    for sym, mid, mname in (("HKHSI", "hsi_pe", "恒生指数 PE-TTM (港股极值代理)"), ("HKHSTECH", "hstech_pe", "恒生科技 PE-TTM")):
+        item = danjuan_map.get(sym)
+        if item and safe_float(item.get("pe")) is not None:
+            pe_val = float(item["pe"])
+            dt = datetime.fromtimestamp(int(item["ts"]) / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d") if item.get("ts") else ""
+            metrics[mid] = MetricPoint(
+                metric_id=mid, category="hk_switch", name=mname,
+                value=round(pe_val, 2), unit="x", formatted_value=f"{pe_val:.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)",
+                    source_url="https://danjuanfunds.com/djmodule/value-center",
+                    api_url="https://danjuanfunds.com/djapi/index_eva/dj",
+                    as_of=dt, fetched_at=fetched,
+                    formula=f"{sym} 滚动市盈率 PE-TTM（用于监测港股极值反手狙击区间）",
+                    raw_excerpt=f"{sym}: PE={pe_val:.2f}x, PB={item.get('pb')}, 股息率={(safe_float(item.get('yeild')) or 0)*100:.2f}%",
+                ),
+            )
+
+    # 9) 港股通南向资金近 5 日 / 20 日净买入
+    sb_by_date: dict[str, float] = {}
+    sb_api_ref = ""
+    for mtype in ("002", "004"):
+        sb_url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            + urllib.parse.urlencode(
+                {
+                    "reportName": "RPT_MUTUAL_DEAL_HISTORY",
+                    "columns": "MUTUAL_TYPE,TRADE_DATE,NET_DEAL_AMT",
+                    "filter": f'(MUTUAL_TYPE="{mtype}")',
+                    "pageNumber": "1",
+                    "pageSize": "25",
+                    "sortColumns": "TRADE_DATE",
+                    "sortTypes": "-1",
+                }
+            )
+        )
+        if mtype == "002":
+            sb_api_ref = sb_url
+        try:
+            d = http_get_json(sb_url)
+            rows = ((d if isinstance(d, dict) else {}).get("result") or {}).get("data") or []
+            for r in rows:
+                dt = _fmt_date_ymd(str(r.get("TRADE_DATE") or ""))
+                amt_m = safe_float(r.get("NET_DEAL_AMT"))
+                if dt and amt_m is not None:
+                    sb_by_date[dt] = sb_by_date.get(dt, 0.0) + (amt_m / 100.0)
+        except Exception as exc:
+            warnings.append(f"港股通南向资金 ({mtype}) 获取失败: {exc}")
+
+    if sb_by_date:
+        dts = sorted(sb_by_date.keys())
+        latest_sb_dt = dts[-1]
+        sum5 = round(sum(sb_by_date[d] for d in dts[-5:]), 1)
+        sum20 = round(sum(sb_by_date[d] for d in dts[-min(20, len(dts)):]), 1)
+        for mid, mname, val, desc in (
+            ("southbound_5d_yi", "港股通南向资金近 5 日净买入", sum5, f"近5日={sum5:+.1f}亿港元"),
+            ("southbound_20d_yi", "港股通南向资金近 20 日净买入", sum20, f"近20日={sum20:+.1f}亿港元 (日均={sum20/min(20,len(dts)):+.1f}亿)"),
+        ):
+            metrics[mid] = MetricPoint(
+                metric_id=mid, category="hk_switch", name=mname,
+                value=val, unit="亿港元", formatted_value=f"{val:+.1f} 亿港元", status="live",
+                evidence=SourceEvidence(
+                    source_name="港交所 / 东方财富沪深港通南向历史成交",
+                    source_url="https://data.eastmoney.com/hsgt/index.html", api_url=sb_api_ref,
+                    as_of=latest_sb_dt, fetched_at=fetched,
+                    formula="沪港通(002) + 深港通(004) 南向净买入成交额合计",
+                    raw_excerpt=f"截至{latest_sb_dt}: {desc}",
+                ),
+            )
+
+
+def collect_earnings_and_macro_metrics(
+    metrics: dict[str, MetricPoint],
+    warnings: list[str],
+) -> None:
+    """维度⑥ & 范式温度计：官方制造业PMI、PPI、CPI、社零同比与A股业绩预告预喜率。"""
+    fetched = _now_str()
+
+    # 1) 制造业 PMI & 非制造业 PMI
+    pmi_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_ECONOMY_PMI",
+                "columns": "REPORT_DATE,TIME,MAKE_INDEX,NMAKE_INDEX",
+                "pageNumber": "1",
+                "pageSize": "3",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        d = http_get_json(pmi_url)
+        rows = ((d if isinstance(d, dict) else {}).get("result") or {}).get("data") or []
+        if rows:
+            r0 = rows[0]
+            period = str(r0.get("TIME") or "")
+            mfg = safe_float(r0.get("MAKE_INDEX"))
+            nmfg = safe_float(r0.get("NMAKE_INDEX"))
+            prev_mfg = safe_float(rows[1].get("MAKE_INDEX")) if len(rows) > 1 else None
+            if mfg is not None:
+                metrics["pmi_mfg"] = MetricPoint(
+                    metric_id="pmi_mfg", category="earnings", name="官方制造业 PMI",
+                    value=round(mfg, 1), unit="",
+                    formatted_value=f"{mfg:.1f}" + (f" (前值 {prev_mfg:.1f})" if prev_mfg is not None else ""),
+                    status="live",
+                    evidence=SourceEvidence(
+                        source_name="国家统计局 / 东方财富宏观 PMI",
+                        source_url="https://data.eastmoney.com/cjsj/pmi.html", api_url=pmi_url,
+                        as_of=period, fetched_at=fetched,
+                        formula="中国官方制造业采购经理人指数（50为荣枯线）",
+                        raw_excerpt=f"{period}: 制造业PMI={mfg:.1f}, 非制造业PMI={nmfg}",
+                    ),
+                )
+            if nmfg is not None:
+                metrics["pmi_non_mfg"] = MetricPoint(
+                    metric_id="pmi_non_mfg", category="earnings", name="官方非制造业 PMI",
+                    value=round(nmfg, 1), unit="", formatted_value=f"{nmfg:.1f}", status="live",
+                    evidence=SourceEvidence(
+                        source_name="国家统计局 / 东方财富宏观 PMI",
+                        source_url="https://data.eastmoney.com/cjsj/pmi.html", api_url=pmi_url,
+                        as_of=period, fetched_at=fetched,
+                        formula="中国官方非制造业商务活动指数", raw_excerpt=f"{period}: 非制造业PMI={nmfg:.1f}",
+                    ),
+                )
+    except Exception as exc:
+        warnings.append(f"制造业 PMI 抓取失败: {exc}")
+
+    # 2) PPI / CPI / 社零同比
+    for rn, col, mid, mname, page, formula in (
+        ("RPT_ECONOMY_PPI", "BASE_SAME", "ppi_yoy", "中国 PPI 同比增速", "https://data.eastmoney.com/cjsj/ppi.html", "工业生产者出厂价格指数同比增长率"),
+        ("RPT_ECONOMY_CPI", "NATIONAL_SAME", "cpi_yoy", "中国 CPI 同比增速", "https://data.eastmoney.com/cjsj/cpi.html", "全国居民消费价格指数同比增长率"),
+        ("RPT_ECONOMY_TOTAL_RETAIL", "RETAIL_TOTAL_SAME", "retail_yoy", "社会消费品零售总额当月同比", "https://data.eastmoney.com/cjsj/xfzls.html", "社会消费品零售总额当月同比增长率（衡量居民终端内需）"),
+    ):
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            + urllib.parse.urlencode(
+                {
+                    "reportName": rn,
+                    "columns": f"REPORT_DATE,TIME,{col}",
+                    "pageNumber": "1",
+                    "pageSize": "3",
+                    "sortColumns": "REPORT_DATE",
+                    "sortTypes": "-1",
+                }
+            )
+        )
+        try:
+            d = http_get_json(url)
+            rows = ((d if isinstance(d, dict) else {}).get("result") or {}).get("data") or []
+            if rows and safe_float(rows[0].get(col)) is not None:
+                val = float(rows[0][col])
+                period = str(rows[0].get("TIME") or "")
+                metrics[mid] = MetricPoint(
+                    metric_id=mid, category="earnings", name=mname,
+                    value=round(val, 2), unit="%", formatted_value=f"{val:+.1f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name=f"国家统计局 / 东方财富 ({mname})",
+                        source_url=page, api_url=url, as_of=period, fetched_at=fetched,
+                        formula=formula, raw_excerpt=f"{period}: {mname}={val:+.1f}%",
+                    ),
+                )
+        except Exception as exc:
+            warnings.append(f"{mname} 抓取失败: {exc}")
+
+    # 3) A股上市公司最新报告期业绩预告预喜率
+    pred_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_PUBLIC_OP_NEWPREDICT",
+                "columns": "SECURITY_CODE,PREDICT_TYPE,REPORT_DATE,NOTICE_DATE",
+                "pageNumber": "1",
+                "pageSize": "500",
+                "sortColumns": "NOTICE_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        d = http_get_json(pred_url)
+        rows = ((d if isinstance(d, dict) else {}).get("result") or {}).get("data") or []
+        by_period: dict[str, dict[str, str]] = {}
+        for r in rows:
+            rep = _fmt_date_ymd(str(r.get("REPORT_DATE") or ""))
+            code = str(r.get("SECURITY_CODE") or "")
+            ptype = str(r.get("PREDICT_TYPE") or "")
+            if rep and code and ptype:
+                by_period.setdefault(rep, {})
+                if code not in by_period[rep]:
+                    by_period[rep][code] = ptype
+
+        chosen_period = next((rep for rep in sorted(by_period.keys(), reverse=True) if len(by_period[rep]) >= 20), "")
+        if not chosen_period and by_period:
+            chosen_period = sorted(by_period.keys(), reverse=True)[0]
+
+        if chosen_period:
+            sample_map = by_period[chosen_period]
+            positive_types = {"预增", "略增", "扭亏", "续盈"}
+            pos_cnt = sum(1 for v in sample_map.values() if v in positive_types)
+            tot_cnt = len(sample_map)
+            rate = round((pos_cnt / tot_cnt) * 100.0, 1)
+            voluntary_note = "（非强制披露季样本偏小，仅作辅助）" if tot_cnt < 400 else ""
+            metrics["earnings_positive_rate"] = MetricPoint(
+                metric_id="earnings_positive_rate", category="earnings",
+                name=f"A股业绩预告预喜率 ({chosen_period}期)",
+                value=rate, unit="%", formatted_value=f"{rate:.1f}% ({pos_cnt}/{tot_cnt}家){voluntary_note}",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name="上市公司公告 / 东方财富业绩预告数据中心",
+                    source_url="https://data.eastmoney.com/bbsj/yjyg.html", api_url=pred_url,
+                    as_of=chosen_period, fetched_at=fetched,
+                    formula="近500条最新预告中该报告期去重公司里(预增+略增+扭亏+续盈)占比" + voluntary_note,
+                    raw_excerpt=f"报告期={chosen_period}: 预喜={pos_cnt}家 / 总样本={tot_cnt}家 ({rate:.1f}%)",
+                ),
+                note="voluntary_small_sample" if tot_cnt < 400 else "",
+            )
+    except Exception as exc:
+        warnings.append(f"业绩预告预喜率抓取失败: {exc}")
+
+
+def collect_all_framework_data(
+    config: dict,
+    storage=None,
+) -> tuple[
+    list[IndexSnapshot],
+    list[EtfFlowItem],
+    list[IndustryShareItem],
+    dict[str, MetricPoint],
+    list[str],
+]:
+    """统一执行全框架六大维度 + 港股狙击开关 + 基准指数的实时数据采集。"""
+    metrics: dict[str, MetricPoint] = {}
+    warnings: list[str] = []
+
+    # 1) 核心基准指数快照 + 260日K线（腾讯+Yahoo，极速稳定）
+    indices, klines_cache, idx_warns = collect_index_snapshots(config.get("indices") or [])
+    warnings.extend(idx_warns)
+
+    # 2) 估值锚与 3Y 滚动 ERP（CSIndex + 中债收益率 + 蛋卷）
+    _, danjuan_map, treasury_rows = collect_valuation_metrics(metrics, warnings)
+
+    # 3) 两融与拥挤度（先采全A 5日成交额，复用 CSIndex 000985 官方序列）
+    #    先采两融和情绪前置成交额 -> 再算行业占比 -> 再合成情绪温度计
+    margin_summary: dict[str, float] = {}
+    # 提前采集全A成交额 + 情绪（注意：情绪需要 margin_summary，因此拆成先采两融再采情绪）
+    top_industries, margin_summary = collect_crowding_and_margin_metrics(metrics, None, warnings)
+    total_5d_yi = collect_sentiment_metrics(metrics, klines_cache, margin_summary, warnings)
+
+    # 若拿到了精确的 5 日全A成交额且行业 5 日成交额可用，同步修正（无额外网络请求）
+    if total_5d_yi and total_5d_yi > 0:
+        for ind in top_industries:
+            if ind.turnover_5d_yi is not None and ind.share_5d_pct is None:
+                ind.share_5d_pct = round((ind.turnover_5d_yi / total_5d_yi) * 100.0, 2)
+
+    # 4) 国家队 6 大核心宽基 ETF 份额与净申赎
+    ref_dates = [r[0] for r in (klines_cache.get("1.000300") or [])]
+    etf_flows = collect_national_team_etf_metrics(metrics, ref_dates, storage, warnings)
+
+    # 5) 内外流动性 & 港股极值狙击开关
+    collect_liquidity_and_hk_metrics(metrics, treasury_rows, danjuan_map, warnings)
+
+    # 6) 宏观基本面与盈利修正代理
+    collect_earnings_and_macro_metrics(metrics, warnings)
+
+    return indices, etf_flows, top_industries, metrics, warnings
