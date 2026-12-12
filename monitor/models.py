@@ -147,6 +147,7 @@ class PositionBlueprint:
     layer4_global_satellite: str  # 第四层：全球分散与抗通胀卫星
     total_china_equity: str  # 中资总权益 = 第二层 + 第三层
     action_discipline: list[str] = field(default_factory=list)
+    checks: dict = field(default_factory=dict)
 
 
 @dataclass

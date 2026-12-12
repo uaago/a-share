@@ -93,7 +93,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
             max_score=2.0,
             light=b1_light,
             summary=b1_summary,
-            rule_basis="2分: 全指PE≤16.0x 且 300股息≥3.3% 且 300 ERP≥6.5%(或Z≥+1.2SD)；1分: 全指PE 16–19.5x / 300股息3.0–3.2%；0分: 全指PE>19.5x或股息<2.8%",
+            rule_basis="三项标准：全指市盈率≤16倍、沪深300股息率≥3.3%、股债利差≥6.5个百分点（或比近3年平均高至少1.2个标准差）。满足三项得2分，两项得1.5分。市盈率≤17倍、股息率≥3.15%且利差高于均值至少0.8个标准差也得1.5分。其余不足1.5分。",
             metric_ids=b1_ids,
             missing_metrics=b1_missing,
         )
@@ -146,7 +146,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
             max_score=2.0,
             light=b2_light,
             summary=b2_summary,
-            rule_basis="2分: 单行业5日成交<10%且TMT<25%且主线乖离<10%；0.5分: 拥挤偏高未出清；0分: 单行业≥18%且TMT≥40%或高位抱团硬扛",
+            rule_basis="单行业占比、泛科技占比、热门指数偏离250日均线的幅度分别低于10%、25%、10%得2分。单行业占比≥22%，或≥18%且另两项之一≥40%，得0分。其余按集中程度给0.5至1.5分。",
             metric_ids=b2_ids,
             missing_metrics=b2_missing,
         )
@@ -187,7 +187,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
             max_score=2.0,
             light=b3_light,
             summary=b3_summary,
-            rule_basis="2分: 核心宽基ETF近2-4周大额净申购(≥+500亿)；1分: 份额基本持平；0分: 持续净赎回(<-500亿)",
+            rule_basis="近4周估算净申购≥500亿元，或近2周、4周均≥300亿元，得2分。近4周净赎回超过500亿元得0分。申购和赎回只能反映基金份额变化，不能识别出资人。",
             metric_ids=b3_ids,
             missing_metrics=b3_missing,
         )
@@ -238,7 +238,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
             max_score=2.0,
             light=b4_light,
             summary=b4_summary,
-            rule_basis="2分: 情绪温度计≤-0.8且成交地量(≤25%分位)；1.5分: 情绪偏冷(≤-0.5)；0分: 成交活跃/情绪亢奋(>+0.3)",
+            rule_basis="情绪读数≤−0.8且成交处在近250日最低的25%内（或成交分位缺失），得2分。读数在−0.5以下或成交明显缩减且读数≤−0.35，得至少1.5分。超过0.3得0分。",
             metric_ids=b4_ids,
             missing_metrics=b4_missing,
         )
@@ -301,7 +301,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
             max_score=2.0,
             light=b5_light,
             summary=b5_summary,
-            rule_basis="2分: 美债≤4.0%+油价≤$78+M1-M2剪刀差改善；1分: 内松外紧/局部改善；0-0.5分: 高美债(>4.75%)+高油价(>$90)+离岸紧缩逆风",
+            rule_basis="美国10年期国债收益率≤4%、油价≤78美元、M1与M2增速差≥−1个百分点分别得0.7、0.5、0.5分；美元指数和南向资金合计最多0.3分。各项分档计分，合计取最接近的半分。",
             metric_ids=b5_ids,
             missing_metrics=b5_missing,
         )
@@ -359,7 +359,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
             max_score=2.0,
             light=b6_light,
             summary=b6_summary,
-            rule_basis="2分: PMI≥50.5+社零≥5%+预喜率≥60%+温和再通胀；0.5-1分: 筑底未转强；0分: 收缩+内需弱+盈利下修",
+            rule_basis="制造业采购经理指数、消费品零售增速、业绩预告、物价分别最多0.6、0.5、0.6、0.3分。自愿披露小样本最多计0.3分，不能确认盈利修复。合计取最接近的半分。",
             metric_ids=b6_ids,
             missing_metrics=b6_missing,
         )
@@ -386,6 +386,13 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
     )
 
 
+CROWD_LIMITS = {"sw1_top1_5d_share": 18.0, "sw1_tmt_5d_share": 40.0, "hot_mainline_ma250_bias": 40.0}
+
+
+def _crowded_metrics(metrics: dict[str, MetricPoint]) -> list[str]:
+    return [key for key, limit in CROWD_LIMITS.items() if (value := _val(metrics, key)) is not None and value > limit]
+
+
 def score_top_card(
     metrics: dict[str, MetricPoint],
     indices: list[IndexSnapshot],
@@ -407,11 +414,7 @@ def score_top_card(
         t1_score, t1_light = 0.0, "neutral"
         t1_summary = "拥挤度代理暂缺"
     else:
-        red = (
-            (top1_5d is not None and top1_5d > 18.0)
-            or (tmt_5d is not None and tmt_5d > 40.0)
-            or (hot_bias is not None and hot_bias > 40.0)
-        )
+        red = bool(_crowded_metrics(metrics))
         yellow = (
             (top1_5d is not None and top1_5d >= 14.0)
             or (tmt_5d is not None and tmt_5d >= 32.0)
@@ -437,7 +440,7 @@ def score_top_card(
             max_score=3.0,
             light=t1_light,
             summary=t1_summary,
-            rule_basis="红灯3分: 单行业5日成交>18% 或 TMT>40% 或 主线乖离MA250>+40%；黄灯1.5分: 14%-18% / TMT 32%-40% / 乖离>30%",
+            rule_basis="单行业成交占比>18%、泛科技合计>40%、热门指数高过250日均线>40%，任意一项满足就得3分，单独触发警戒。未达警戒时，任一项达到14%、32%、30%的对应门槛得1.5分。",
             metric_ids=t1_ids,
             missing_metrics=t1_missing,
         )
@@ -473,7 +476,7 @@ def score_top_card(
             max_score=3.0,
             light=t2_light,
             summary=t2_summary,
-            rule_basis="红灯3分: 核心宽基ETF连续4-6周大额净赎回(>800亿)；黄灯1.5分: 停止申购并出现零星净赎回(>150-300亿)",
+            rule_basis="近4周或6周中任一窗口估算净赎回≥800亿元得3分；否则近4周净赎回≥150亿元或近6周≥300亿元得1.5分。两个窗口重叠，不相加。",
             metric_ids=t2_ids,
             missing_metrics=t2_missing,
         )
@@ -509,7 +512,7 @@ def score_top_card(
         t3_summary = (
             f"中证全指PE {_fmt_metric_inline(metrics, 'csi_all_pe')} (红线≥20.2x) | "
             f"3Y ERP分位 {_fmt_metric_inline(metrics, 'hs300_erp_3y_pct')} (红线<20%) | "
-            f"沪深300点位 {f'{hs300_px:.1f}' if hs300_px is not None else 'N/A'} (目标带4500-4550)"
+            f"沪深300点位 {f'{hs300_px:.1f}' if hs300_px is not None else 'N/A'}"
         )
 
     dims.append(
@@ -520,7 +523,7 @@ def score_top_card(
             max_score=2.0,
             light=t3_light,
             summary=t3_summary,
-            rule_basis="红灯2分: 全指PE≥20.2x(或60日急拉>25%)且3Y ERP分位<20%；黄灯1分: 全指PE 19.0-20.1x或沪深300逼近4500",
+            rule_basis="全指市盈率≥21.5倍得2分；若≥20.2倍或全指60日涨幅≥25%，且股债利差处在近3年底部20%或分位缺失，也得2分。其余情况，市盈率≥19倍、沪深300≥4500点或利差分位<35%任一满足得1分。",
             metric_ids=t3_ids,
             missing_metrics=t3_missing,
         )
@@ -567,7 +570,7 @@ def score_top_card(
             max_score=2.0,
             light=t4_light,
             summary=t4_summary,
-            rule_basis="红灯2分: 美债≥5.0%或油价≥$95与收紧共振；1.5分: 美债≥4.75%且油价≥$90；黄灯1分: 美债≥4.5%或油价≥$85",
+            rule_basis="美国10年期国债收益率≥5%或油价≥95美元得2分；两者分别达到4.75%、90美元得1.5分。否则美债≥4.5%、油价≥85美元、美元指数≥105或上海隔夜拆借利率≥2.1%任一满足得1分。",
             metric_ids=t4_ids,
             missing_metrics=t4_missing,
         )
@@ -612,7 +615,7 @@ def score_top_card(
             max_score=2.0,
             light=t5_light,
             summary=t5_summary,
-            rule_basis="红灯2分: 成交≥90%分位且小微盘20日跑赢红利≥10pct且情绪≥+0.8；黄灯1分: 成交≥75%分位或小盘超额≥6pct",
+            rule_basis="成交处在近250日最高的10%、小盘股20日跑赢红利低波至少10个百分点、情绪≥0.8，三项同时满足得2分；否则成交分位≥75%、小盘跑赢至少6个百分点或情绪≥0.45任一满足得1分。",
             metric_ids=t5_ids,
             missing_metrics=t5_missing,
         )
@@ -686,13 +689,31 @@ def map_position_blueprint(
                 and scores["B6"] >= 1.5 and (_val(metrics, "pmi_mfg") or 0) >= 50)
     margin = _val(metrics, "margin_20d_chg_pct")
     deleveraging = margin is not None and margin <= -8
-    crowded = scores["T1"] >= 3
-    hot = top.total_score >= 6.5 or crowded or (valuation[0] or 0) >= 20.2
+    alerts = {
+        "crowded": scores["T1"] >= 3,
+        "risk_score": top.total_score >= 6.5,
+        "expensive": (valuation[0] or 0) >= 20.2,
+        "margin": deleveraging,
+        "weak": weak,
+    }
+    guarded = any(alerts.values())
+    defensive = below and (top.total_score >= 8.5 or top.resonance_triggered or (weak and deleveraging))
+    first = cheap and bottom.total_score >= 6.5 and not below
+    second = cheap and bottom.total_score >= 8.5 and above and verified
     reason = (f"沪深300与中证全指：{trend}；估值{'达标' if cheap else '未达标' if complete else '缺数'}；"
               f"景气与预告{'支持' if verified else '未确认'}；两融20日{f'{margin:+.1f}%' if margin is not None else '缺数'}。")
     rules = ["政策表态与机构目标不加分；宽基ETF申赎不能识别交易者。",
              "个股另核对每股自由现金流、资本回报与稀释；景气及预告不能替代财报。",
              "比例仅作情景测算，非交易指令；同档不重复操作，先检查组合回撤预算。"]
+
+    weak_styles = []
+    required = {"sw1_top1_5d_share": "行业5日成交占比", "nt_flow_4w_yi": "ETF四周申赎",
+                "ashare_turnover_250d_pct": "成交分位", "margin_20d_chg_pct": "融资余额20日变化"}
+    missing = [name for key, name in required.items() if _val(metrics, key) is None]
+    if not complete:
+        missing.append("估值")
+    if not ready:
+        missing.append("两个指数的同日均线")
 
     def plan(name, color, swing, action):
         equity = 20 + swing if swing is not None else None
@@ -705,29 +726,41 @@ def map_position_blueprint(
             layer4_global_satellite="15%" if equity is not None else "待核验",
             total_china_equity=f"{equity}%" if equity is not None else "待核验",
             action_discipline=[action, *rules],
+            checks={
+                "eligible": sorted(key for key in metrics if _val(metrics, key) is not None),
+                "missing": missing,
+                "alerts": [key for key, triggered in alerts.items() if triggered],
+                "crowded_metrics": _crowded_metrics(metrics),
+                "crowd_limits": CROWD_LIMITS,
+                "trend": "unknown" if not ready else "above" if above else "below" if below else "mixed",
+                "weak_styles": weak_styles,
+                "cheap": cheap if complete else None,
+                "verified": verified,
+                "defensive": defensive,
+                "first": first and not guarded and not missing,
+                "second": second and not guarded and not missing,
+            },
         )
 
     for item in indices or []:
         if item.code not in ("000688", "399006", "000852") or not ready or item.as_of != core["000300"].as_of:
             continue
         if item.ma20 and item.ma60 and 0 < item.price < min(item.ma20, item.ma60):
+            weak_styles.append(item.name)
             rules.append(f"{item.name}低于20及60日线，宽基修复不代表该风格修复，单独复核风险。")
-    required = {"sw1_top1_5d_share": "行业5日成交占比", "nt_flow_4w_yi": "ETF四周申赎",
-                "ashare_turnover_250d_pct": "成交分位", "margin_20d_chg_pct": "两融20日变化"}
-    missing = [name for key, name in required.items() if _val(metrics, key) is None]
-    if missing or not complete or not ready:
-        reason += " 缺项：" + "、".join(missing + ([] if complete else ["估值"]) + ([] if ready else ["双宽基均线"]))
-        if weak or deleveraging or hot:
+    if missing:
+        reason += " 缺项：" + "、".join(missing)
+        if guarded:
             rules.insert(0, "已有风险信号，先复核集中度与杠杆，不因缺数解除警戒。")
-        return plan("风险待核验" if weak or deleveraging or hot else "数据待核验", "#d97706", None,
+        return plan("风险待核验" if guarded else "数据待核验", "#d97706", None,
                     "数据不全，不推算仓位；缺项恢复前暂停依此模型扩仓。")
-    if below and (top.total_score >= 8.5 or top.resonance_triggered or (weak and deleveraging)):
+    if defensive:
         return plan("风险收缩", "#b91c1c", 0, "高热破位或双弱叠加去杠杆，复核剩余波段风险，不据此清空长期仓。")
-    if hot or deleveraging or weak:
+    if guarded:
         return plan("风险警戒", "#d97706", 5, "暂停扩仓，先复核拥挤行业和融资暴露，分批回收超预算风险。")
-    if cheap and bottom.total_score >= 8.5 and above and verified:
+    if second:
         return plan("修复确认", "#15803d", 25, "估值、趋势与景气代理一致；复核现金流后再分批评估第二档。")
-    if cheap and bottom.total_score >= 6.5 and not below:
+    if first:
         return plan("低估试探", "#16755a", 15, "只评估首批；双宽基站回20日线且景气支持前不升档。")
     return plan("观察", "#475569", 10, "不因单一低PE或政策新闻扩仓；观察估值和市场修复。")
 

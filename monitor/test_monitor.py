@@ -83,6 +83,41 @@ class FrameworkMonitorTests(unittest.TestCase):
         self.assertEqual(report.top_card.dimensions[0].score, 0)
         self.assertTrue(report.paradigm_checks[0].passed)
         self.assertEqual(report.position_plan.total_china_equity, "待核验")
+        self.assertNotIn("nt_flow_4w_yi", report.position_plan.checks["eligible"])
+        self.assertNotIn("sw1_top1_5d_share", report.position_plan.checks["eligible"])
+        self.assertTrue(report.position_plan.checks["missing"])
+        self.assertFalse(report.position_plan.checks["first"])
+
+    def test_single_concentration_warning_explains_low_risk_total(self):
+        readings = {
+            "sw1_top1_5d_share": 23.61, "sw1_tmt_5d_share": 41.98, "hot_mainline_ma250_bias": -11.94,
+            "nt_flow_4w_yi": 1492.3, "margin_20d_chg_pct": -2.98, "ashare_turnover_250d_pct": 10,
+            "csi_all_pe": 19.42, "hs300_dy": 3.02, "hs300_erp": 5.96, "us10y_yield": 4.88,
+        }
+        metrics = {key: _mp(key, "test", key, value) for key, value in readings.items()}
+        indices = [IndexSnapshot("1." + code, code, code, "宽基", price, 0, 0, ma20=100, ma60=115,
+                                 as_of="2026-11-26") for code, price in (("000300", 95), ("000985", 110))]
+
+        def evaluate():
+            return evaluate_framework_report(
+                generated_at=datetime(2026, 11, 26, tzinfo=LOCAL_TZ), trigger_label="test",
+                indices=indices, etf_flows=[], top_industries=[], metrics=metrics,
+                policy_news=[], institution_news=[], warnings=[],
+            )
+
+        report = evaluate()
+        self.assertEqual(report.top_card.total_score, 5)
+        self.assertEqual(report.position_plan.regime_name, "风险警戒")
+        self.assertEqual(report.position_plan.checks["alerts"], ["crowded"])
+        self.assertEqual(report.position_plan.checks["trend"], "mixed")
+        self.assertEqual(report.position_plan.checks["crowded_metrics"], ["sw1_top1_5d_share", "sw1_tmt_5d_share"])
+        metrics["sw1_tmt_5d_share"].status = "fallback"
+        self.assertEqual(evaluate().position_plan.checks["crowded_metrics"], ["sw1_top1_5d_share"])
+        metrics["sw1_top1_5d_share"].value = 18
+        metrics["sw1_tmt_5d_share"].status = "live"
+        metrics["sw1_tmt_5d_share"].value = 40
+        self.assertEqual(evaluate().position_plan.checks["alerts"], [])
+        self.assertEqual(evaluate().position_plan.regime_name, "观察")
 
     def test_rolling_erp_zscore_calculation(self):
         # 构造 30 个历史点，最后一点 PE 显著下降 -> ERP 明显升高 -> Z-Score > 1.5
@@ -138,13 +173,18 @@ class FrameworkMonitorTests(unittest.TestCase):
                                           panic_metrics, indices)
 
         self.assertEqual(scenario().regime_name, "修复确认")
+        self.assertTrue(scenario().checks["second"])
         panic_metrics["earnings_positive_rate"].note = "voluntary_small_sample"
         self.assertEqual(scenario().regime_name, "低估试探")
+        self.assertTrue(scenario().checks["first"])
+        self.assertFalse(scenario().checks["second"])
         for item in indices:
             item.price = 90
         self.assertEqual(scenario().regime_name, "风险警戒")
         panic_metrics["margin_20d_chg_pct"].value = -10
         self.assertEqual(scenario().regime_name, "风险收缩")
+        self.assertTrue(scenario().checks["defensive"])
+        self.assertFalse(scenario().checks["first"])
         indices[0].as_of = "2026-11-25"
         self.assertEqual(scenario().total_china_equity, "待核验")
 

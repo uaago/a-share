@@ -981,7 +981,7 @@ def collect_crowding_and_margin_metrics(
             evidence=SourceEvidence(
                 source_name=ind_source_name, source_url=top1_5d.source_url, api_url=ind_api_url,
                 as_of=latest_ind_date, fetched_at=fetched,
-                formula="最大单行业近5日累计成交额占比（备用源回退时采用最新单日行业占比代理）",
+                formula="有5日数据的样本行业中，取累计成交额占比最高者。没有全市场5日总额时，用当日各行业合计×5估算分母。只有单日数据时不参与评分。",
                 raw_excerpt=f"{top1_5d.name}={top1_5d_val:.2f}% | Top3: " + ", ".join(f"{x.name}({x.share_1d_pct:.1f}%)" for x in raw_inds[:3]),
             ),
         )

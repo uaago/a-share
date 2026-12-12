@@ -148,6 +148,7 @@ def build_site_payload(
             "color": p.regime_color,
             "reason": p.trigger_reason,
             "discipline": list(p.action_discipline),
+            "checks": p.checks,
         },
         "position": {
             "china_equity": p.total_china_equity,
@@ -211,14 +212,15 @@ def write_site_files(
     template_dir = Path(template_dir)
     written: list[str] = []
 
-    index_src = template_dir / "index.html"
-    if not index_src.exists():
-        raise PublishError(f"找不到页面模板: {index_src}")
-    index_text = index_src.read_text(encoding="utf-8")
-    index_dst = site_dir / "index.html"
-    if not index_dst.exists() or index_dst.read_text(encoding="utf-8") != index_text:
-        _atomic_write(index_dst, index_text)
-        written.append("index.html")
+    for filename in ("index.html", "dashboard.css", "dashboard.js"):
+        source = template_dir / filename
+        if not source.is_file():
+            raise PublishError(f"找不到页面模板: {source}")
+        content = source.read_text(encoding="utf-8")
+        destination = site_dir / filename
+        if not destination.exists() or destination.read_text(encoding="utf-8") != content:
+            _atomic_write(destination, content)
+            written.append(filename)
 
     nojekyll = site_dir / ".nojekyll"  # 跳过 Jekyll 构建，部署更快
     if not nojekyll.exists():

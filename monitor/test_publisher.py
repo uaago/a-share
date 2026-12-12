@@ -76,6 +76,8 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([p["date"] for p in data["history"]], ["2026-11-25", "2026-11-26"])
         self.assertIsNone(next(m for m in data["metrics"] if m["id"] == "bad")["value"])
         self.assertTrue(data["cards"]["top"]["thresholds"])
+        self.assertEqual(data["regime"]["checks"]["eligible"], ["csi_all_pe"])
+        self.assertIn("估值", data["regime"]["checks"]["missing"])
 
     def test_write_site_files_and_archive_pruning(self):
         payload = build_site_payload(_report())
@@ -86,6 +88,9 @@ class PublisherTests(unittest.TestCase):
             old.write_text("{}")
             files = write_site_files(site, payload, template_dir=TEMPLATE_DIR, archive=True, keep_archive_days=30)
             self.assertIn("data/latest.json", files)
+            for asset in ("dashboard.css", "dashboard.js"):
+                self.assertIn(asset, files)
+                self.assertEqual((site / asset).read_text("utf-8"), (TEMPLATE_DIR / asset).read_text("utf-8"))
             self.assertTrue((site / "index.html").exists() and (site / ".nojekyll").exists())
             self.assertTrue((site / "data" / "archive" / "2026-11-26.json").exists())
             self.assertFalse(old.exists())
