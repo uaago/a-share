@@ -8,3 +8,5 @@ __pycache__/
 /logs/
 /preview_site/
 /nightly_site/
+个人组合*.json
+portfolio-private*.json

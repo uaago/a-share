@@ -1,0 +1,82 @@
+.desk .tools,.steps{display:flex;gap:10px 18px;align-items:center;flex-wrap:wrap}
+.lead .tools{margin-top:18px}
+.desk-btn{border-radius:9px;border:1px solid var(--rule);padding:8px 15px;background:var(--sheet);font-weight:600;font-size:14px}
+.desk-btn.primary{color:var(--sheet);background:var(--cold);border-color:var(--cold)}
+.desk-btn:hover{box-shadow:0 0 0 2px var(--cold)}
+.price-board{background:#123f3b;color:#f6fff9;border-radius:var(--curve);padding:24px 28px}
+.price-board small,.price-board p,.ruler-key{font-size:13px;color:#c3ddd8}
+.price-board p{margin-top:16px;border-top:1px solid #ffffff30;padding-top:12px}
+.gauge{margin:20px 0 12px}
+.gauge strong{font:600 17px var(--num),var(--cjk);color:#f7d6a2}
+.ruler{height:8px;margin:9px 0 0;border-radius:10px;background:linear-gradient(to right,#73dec0 20%,#53807b 20% 80%,#f8bb7f 80%);position:relative}
+.ruler i{position:absolute;top:50%;transform:translate(-50%,-50%);width:16px;height:16px;border:3px solid white;border-radius:50%;background:#173e39}
+.macro-note,.advice{font-size:14px;padding:13px 17px;background:var(--cold-soft);border-radius:10px;color:var(--ink2);margin-top:18px}
+.macro-note{display:flex;gap:10px 20px;flex-wrap:wrap;align-items:baseline}
+.macro-note span{flex:1 1 320px}
+.macro-note strong,.advice b,.review-line b{color:var(--cold)}
+.style-list{padding-block:6px;margin-bottom:10px}
+.style-row{display:grid;grid-template-columns:1.1fr 1.85fr 1fr .85fr 1.35fr;gap:16px;align-items:center;padding-block:18px;font-size:14px}
+.style-row+.style-row,.review-line+.review-line,.cor-row+.cor-row{border-top:1px solid var(--rule)}
+.style-row.headings{font-size:13px;color:var(--ink3);padding-block:12px}
+.fund-name b{font-size:16px}
+.held{color:var(--cold);margin-top:5px;font-weight:600}
+.fund-call p,.review-line p,.logic,.intro p{margin-top:5px;color:var(--ink2)}
+.fund-call p{line-height:1.6}
+.fund-change b{font-size:18px}
+.fund-value .small,.curve .small{font-size:12px}
+.spark{display:block;width:100%;max-width:124px;overflow:visible;color:var(--cold)}
+.logic p+p{margin-top:12px}
+.logic{max-width:850px}
+.steps{margin-top:16px;color:var(--cold);justify-content:space-between}
+.total{font-size:30px;margin-top:4px}
+.allocation-bar{display:flex;height:15px;margin:16px 0;border-radius:5px;gap:1px;overflow:hidden}
+.allocation-row{display:grid;grid-template-columns:1fr auto 72px;gap:2px 10px;font-size:14px;padding:8px 0;border-top:1px solid var(--grid);align-items:baseline}
+.allocation-row strong{text-align:right}
+.allocation-note{font-size:12px;grid-column:1/-1;color:var(--ink3)}
+.cash-box{font-size:14px;margin-top:14px;padding:15px;background:var(--cold-soft);border-radius:10px}
+.cash-box p{margin-top:6px;color:var(--ink2)}
+.reviews h3{font-size:20px;margin-top:14px}
+.review-line{padding:15px 0;overflow-wrap:anywhere}
+.cor-row{display:grid;grid-template-columns:2fr 2fr 52px 150px;gap:14px;align-items:center;font-size:14px;padding-block:12px}
+.cor-axis{position:relative;height:9px;border-radius:4px;background:var(--grid)}
+.cor-axis:before{content:"";position:absolute;left:50%;height:17px;top:-4px;border-left:1px solid var(--ink)}
+.cor-axis i{position:absolute;top:0;bottom:0}
+.correlations>.small{margin-top:12px}
+.editor{width:min(760px,94vw);max-height:90dvh;padding:0 24px}
+.editor .between{padding-block:16px}
+.editor h3{margin-top:18px}
+.edit-grid{margin:10px 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 15px}
+.edit-grid label{display:flex;flex-direction:column;justify-content:end;font-size:13px;overflow-wrap:anywhere}
+.edit-grid input,.edit-grid select{margin-top:4px;width:100%;font-size:16px}
+.apply{padding:12px 0;position:sticky;bottom:0;background:var(--sheet);border-top:1px solid var(--rule);text-align:right}
+#scores{margin-top:10px;padding-inline:0}
+@media(max-width:960px){
+  .fund-change:before{content:"距近120期高点";font-size:12px;display:block;color:var(--ink3)}
+  .style-row{grid-template-columns:1.1fr 1.65fr .9fr .9fr;gap:12px}
+  .fund-call{grid-column:1/-1;display:flex;align-items:baseline;gap:10px}
+  .style-row.headings{display:none}
+  .style-row.headings+div{border:none}
+  .price-board{padding:20px}
+  .cor-row{grid-template-columns:2fr 1fr 48px 135px}
+}
+@media(max-width:700px){
+  .style-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 8px}
+  .held{width:100%;display:flex;align-items:center;gap:10px}
+  .style-row .fund-name{grid-column:1/-1;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .fund-value{grid-column:1/-1}
+  .cor-row{grid-template-columns:minmax(0,1fr) 56px}
+  .cor-row .cor-axis{grid-column:1;grid-row:2}
+  .cor-row .small{grid-column:1/-1}
+  .editor{padding:0 16px}
+  .edit-grid{grid-template-columns:1fr}
+  .macro-note{display:block}
+  .macro-note span{display:block;margin:6px 0}
+  .price-board{padding:18px}
+  .price-board .between{flex-wrap:wrap;gap:5px}
+  .allocation-row{font-size:13px;grid-template-columns:1fr auto auto;gap:4px}
+  .desk .tools{gap:10px}
+  .desk-btn{padding:8px 10px}
+  .steps{display:grid}
+  .desk .dateline{gap:0}
+  .desk h2{font-size:21px}
+}

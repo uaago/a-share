@@ -29,6 +29,9 @@ const fmtTime = iso => { const d=new Date(iso); return isNaN(d)?"":new Intl.Date
 const fmtDay = iso => { const d=new Date(iso); return isNaN(d)?"":new Intl.DateTimeFormat("zh-CN",{...tz,year:"numeric",month:"long",day:"numeric",weekday:"short"}).format(d); };
 
 const glossary = [
+  ["再平衡 · 低配 / 超配","把持仓占比和自己设定的目标比。目标 20%，实际 17%，就是低配 3 个百分点。可以先用新钱补缺口。"],
+  ["回落 · 距高点","从这段时间的最高水平到现在跌了多少。即使跌了很多，企业盈利也可能同时减少，估值不一定便宜。"],
+  ["相关系数 · 同涨同跌","越接近 1，过去涨跌越同步。接近 0 表示线性关系弱，不能保证以后不会一起跌。"],
   ["市盈率 · PE / 估值", "买下每 1 元年盈利要花多少钱。19 倍就是要付约 19 元。盈利会变，不能理解为 19 年一定能回本。"],
   ["股息率 · 分红", "用一年现金分红除以当前价格。3% 表示按过去的分红，每 100 元市值对应约 3 元现金。下次可能不同。"],
   ["股债利差 · ERP", "本表用沪深300市盈率的倒数减中国10年期国债收益率。差距大时股票相对更便宜，但这个差不是保证多赚的收益。"],
@@ -108,170 +111,6 @@ function riskTriggers(view){
   return reasons;
 }
 
-function explanation(view){
-  const {data,checks,stale,missing,alerts,crowd,chance,risk,get}=view;
-  if(stale||data.demo) return ["先核对日期，再做判断","这里只展示当时的行情与评分。请等最新数据更新，不要把旧信号当作今天的操作依据。"];
-  const causes=riskTriggers(view);
-  if(missing.length) return ["数据不全，先别照表调仓",`还缺${missing.join("、")}。${causes.length?"已看到的风险："+causes[0]+"。":"缺数据不等于风险低。"}本期不推算比例。`];
-  if(checks.defensive){
-    const cause=alerts.includes("weak")&&alerts.includes("margin")?"两个指数也在60日均价下方，且市场融资余额近20日降幅达到8%。":
-      data.cards.top.resonance_triggered?"交易拥挤与大额基金赎回同时出现。":`风险分已达 ${fx(risk)}，达到 8.5 分高风险线。`;
-    return ["先查能承受多少亏损","两个大盘指数都低于20日均价。"+cause+"先看可调整的部分，不把这个信号当成清空长期持仓的指令。"];
-  }
-  if(alerts.length){
-    const headline=crowd.length?"暂缓加仓，先查持仓是否扎堆":alerts.includes("margin")?"暂缓加仓，先查借款风险":alerts.includes("weak")?"大盘偏弱，先做亏损试算":"先暂停加仓，检查持仓风险";
-    const firstTrigger=crowd.includes(SECTOR)?`近5日${view.sector}行业的成交占比约 ${pct(get(SECTOR))}，超过了 ${checks.crowd_limits[SECTOR]}%`:causes[0];
-    const gap=risk<6.5?`风险总分 ${fx(risk)}，低于 6.5 分警戒线。但${firstTrigger}，单项就能触发警戒。`:`${firstTrigger}。${crowd.length?"风险总分也已达到警戒线。":""}`;
-    return [headline,gap+(crowd.length?"这不是市场见顶的预报。":"先看风险是否超出自己的承受范围。")];
-  }
-  if(checks.second) return ["修复信号增多，复核第二批","价格、市场走势和企业景气都通过了模型检查。对照首批计划看公司回款和每股现金流，有改善再评估下一批。"];
-  if(checks.first) return ["价格有吸引力，先研究首批","估值已达标，机会分达到 6.5。还没满足第二批条件，先把资金分批计划和判断错误时的应对写下来。"];
-  const wait=[!checks.cheap&&"价格优势还不够",chance<6.5&&`机会分 ${fx(chance)}，未到 6.5 分`,checks.trend==="below"&&"两个指数都低于20日均价"].filter(Boolean);
-  return ["先观察，不急着加仓",wait.join("；")+"。可以先列出想研究的公司，等价格和市场走势都符合条件再看。"];
-}
-
-function figure(view){
-  const {get,sector,checks}=view;
-  const share=get(SECTOR), limit=checks?.crowd_limits?.[SECTOR];
-  if(!isNum(share)||!isNum(limit)||share<0||share>100){
-    return h("aside",{class:"figure"},h("h3",null,"每 100 元成交，有多少集中在同一行业？"),
-      h("p",{class:"unit"},"缺少可核实的 5 日占比，暂不画图。"),h("p",{class:"fig-note"},"不能拿一天的成交额代替五天来判断热度。"));
-  }
-  const graphic=s("svg",{viewBox:"0 0 118 118",class:"waffle",role:"img","aria-label":`100元成交中${sector}约占${fx(share,2)}元`});
-  for(let cell=0;cell<100;cell++){
-    const left=cell%10*12, top=Math.floor(cell/10)*12;
-    graphic.append(s("rect",{x:left,y:top,width:10,height:10,rx:2,fill:"#37605b"}));
-    if(cell<share) graphic.append(s("rect",{x:left,y:top,width:10*Math.min(1,share-cell),height:10,rx:2,fill:cell<limit?"#a2e1c7":"#ffbb70"}));
-  }
-  const excess=share-limit;
-  return h("aside",{class:"figure"},
-    h("div",{class:"between"},h("h3",null,"每 100 元成交，钱都在哪？"),h("span",{class:"fig-label"},"近5日估算")),
-    h("div",{class:"fig-body"},graphic,
-      h("div",null,h("div",null,sector+"约占"),
-        h("div",{class:"fig-number"},fx(share,2),h("small",null," 元")),
-        h("div",{class:"unit"},excess===0?"正好在警戒线上":`${excess>0?"高于":"低于"} ${limit}% 警戒线`,
-          excess!==0&&[h("br"),`${fx(Math.abs(excess),2)} 个百分点`]))),
-    h("p",{class:"fig-note"},h("i",{class:"swatch",style:"background:#a2e1c7"}),"一格 1 元　",
-      excess>0&&[h("i",{class:"swatch",style:"background:#ffbb70"}),"超出部分　"],"成交占比 ≠ 持仓占比"));
-}
-
-function meter(name,card,tone,caption){
-  return h("a",{class:"meter "+tone,href:"#scores"},
-    h("div",{class:"between"},name,h("strong",{class:"num"},fx(card.total),h("small",null," / "+card.max))),
-    h("div",{class:"track","aria-hidden":"true"},h("b",{style:`width:${card.total/card.max*100}%`}),h("i",{style:`left:${6.5/card.max*100}%`})),
-    h("div",{class:"small muted"},caption));
-}
-
-function hero(view){
-  const {data,alerts,missing,stale}=view;
-  const [headline,summary]=explanation(view);
-  const tradingDay=data.indices.find(item=>item.code==="000300")?.as_of;
-  return h("div",{class:"wrap",id:"overview"},
-    h("div",{class:"dateline",id:"stamp"},
-      h("strong",null,"沪深300行情 · ",tradingDay||"日期待核对"),
-      h("span",null,fmtTime(data.generated_at)," 更新",h("span",{class:"schedule"},"　/　每日 20:30 北京时间"))),
-    h("div",{class:"hero-grid"},
-      h("div",{class:"lead"},
-        h("span",{class:"flag"+(alerts.length||missing.length||stale?" caution":"")},stale?"历史复盘 · "+data.regime.name:data.regime.name),
-        h("h1",{class:"verdict"},headline),h("p",{class:"reason"},summary),
-        h("div",{class:"meters"},
-          meter("布局机会",data.cards.bottom,"cold","越高越值得研究 · 6.5 初筛"),
-          meter("市场风险",data.cards.top,"hot","越高越需谨慎 · 6.5 警戒"))),
-      figure(view)));
-}
-
-function tasks(view){
-  const {checks,alerts,blocked,sector,crowd}=view;
-  const focus=crowd.includes(SECTOR)?sector:crowd.includes(TECH)?"泛科技":"持仓最多的行业";
-  const weak=checks?.weak_styles||[];
-  const review=blocked?["核实数据","打开“查数据”看有效日期和缺项。没有新读数时，不据此调整仓位。"]:
-    alerts.length?["先别把新钱加到同一方向","先算最重的行业下跌时会亏多少。超出事先定的上限，优先复核超出的部分；没超不因警戒重复减仓。"]:
-    checks.second?["核对第二批的理由","即使模型通过，也要比较本季和去年同期的每股现金流。若利润增长但回款变慢，先查应收账款。"]:
-    checks.first?["只评估第一批","先写下首批金额和最多能承受的损失。第二批条件没齐，不用一次把计划用完。"]:
-    ["先列观察名单","写出什么价格才有吸引力，以及哪个财报变化会让你放弃。单条利好不足以改变计划。"];
-  const book=[
-    [`算清${focus}在组合里的占比`,"把这个行业的股票市值，加上每只基金投向它的金额。基金名称不同，也可能重复持有同一批股票。"],
-    weak.length?[`单独检查${weak.join("、")}`,"本期低于20日和60日均价。看看你持有的基金是否也偏向这类股票，不要只看大盘涨跌。"]:
-      ["分清长期和临时持仓","长期持有看企业回款和分红；打算灵活调整的部分，核对买入时设定的风险上限。"],
-    review
-  ];
-  const cash=[
-    review,
-    ["分开备用钱和投资钱","列出近期确定会用到的金额，再计算有多少资金能承受波动。不要把下跌本身当作便宜的证据。"],
-    ["给下一次复盘留一个问题",checks?.second?"这家公司增加的利润，扣掉扩产支出后，每股能留下多少钱？":"下一次更新时，先看警戒项是否消失，再看价格和盈利条件。政策新闻不替代这两步。"]
-  ];
-  const debt=[
-    ["先看券商账户，不只看大盘","查清借了多少、利息和到期日，记录合同里的担保比例要求。市场融资余额不是个人账户的安全线。"],
-    ["在券商端做下跌试算","用券商的风险试算功能，核对最重持仓下跌时是否需要补足担保。下面的简单试算不适用于融资账户。"],
-    ["检查能否独立偿还","把可动用现金和近期还款分开列。若无法确定能否履约，先联系券商核实，不以政策托底代替还款计划。"]
-  ];
-  const scenarios=[["已有持仓",book,"#position","去做行业亏损试算"],["准备买入",cash,"#scores","看价格和盈利依据"],["使用融资",debt,"#indices","看各指数强弱"]];
-  const group=h("div",{class:"switch",role:"group","aria-label":"选择持仓情况"});
-  const panel=h("div",{id:"task-panel","aria-live":"polite"});
-  function choose(index){
-    Array.from(group.children).forEach((button,number)=>button.setAttribute("aria-pressed",String(index===number)));
-    const [,items,target,linkText]=scenarios[index];
-    panel.replaceChildren(h("ol",{class:"todo"},items.map(([title,copy],number)=>
-      h("li",null,h("span",{class:"rank","aria-hidden":"true"},number+1),h("div",null,h("b",null,title),h("p",null,copy))))),
-      h("a",{class:"jump",href:target},linkText+" →"));
-  }
-  scenarios.forEach(([label],index)=>group.append(h("button",{type:"button","aria-controls":"task-panel",onclick:()=>choose(index)},label)));
-  choose(0);
-  return h("div",{class:"panel"},h("h2",null,"我现在可以做什么？"),group,panel);
-}
-
-function watch(view){
-  const {checks,alerts,missing,blocked,chance,get,dimensions}=view;
-  const heading=h("h2",null,"什么变化会改变判断？");
-  const checkpoint=(title,tag,copy,kind,more)=>h("div",{class:"checkpoint"},
-    h("div",{class:"between"},title,h("span",{class:"status "+kind},tag)),h("p",null,copy),more);
-  if(blocked) return h("div",{class:"panel"},heading,
-    checkpoint("先恢复可用数据","暂不判断",missing.length?"需要补齐："+missing.join("、")+"。":"请核实更新时间，当前仅供回顾。","wait"),
-    h("p",{class:"fine"},"缺数时，分数可能偏低。原来出现的风险不会因为缺数而消失。"),
-    h("a",{class:"jump",href:"#audit"},"检查指标日期与来源 →"));
-  const names={[SECTOR]:view.sector+"成交占比",[TECH]:"泛科技合计占比",[BIAS]:"热门指数偏离250日均价的幅度"};
-  const reset=checks.crowded_metrics.map(key=>`${names[key]}从 ${pct(get(key))} 回到 ${checks.crowd_limits[key]}% 或以下`);
-  if(alerts.includes("risk_score")) reset.push("风险分降到 6.5 以下");
-  if(alerts.includes("expensive")) reset.push("全指市盈率降到 20.2 倍以下");
-  if(alerts.includes("margin")) reset.push("融资余额20日变化回到 −8% 以上（不含 −8%）");
-  if(alerts.includes("weak")) reset.push("两个指数中至少一个回到20日或60日均价之上或与之持平");
-  const blockers=[];
-  if(!checks.cheap) blockers.push(`估值 ${fx(dimensions.B1.score)} 分，需至少 1.5 分`);
-  if(chance<6.5) blockers.push(`机会分还差 ${fx(6.5-chance)} 分才到 6.5`);
-  if(checks.trend==="below") blockers.push("两个指数中至少一个需回到20日均价或以上");
-  const further=[];
-  if(chance<8.5) further.push(`机会分 ${fx(chance)}，需至少 8.5 分。`);
-  if(checks.trend!=="above"){
-    for(const item of view.data.indices.filter(row=>["000300","000985"].includes(row.code)&&row.price<=row.ma20)){
-      further.push(`${item.name}报 ${fx(item.price,2)} 点，需高于20日均价（本期 ${fx(item.ma20,2)} 点）。`);
-    }
-  }
-  if(!checks.verified){
-    if(dimensions.B6.score<1.5) further.push(`企业景气分 ${fx(dimensions.B6.score)}，需至少 1.5 分。`);
-    if((get("pmi_mfg")??0)<50) further.push(`制造业采购经理指数 ${fx(get("pmi_mfg"))}，需达到 50。`);
-    if((get("earnings_positive_rate")??0)<60||view.metrics.earnings_positive_rate?.note==="voluntary_small_sample")
-      further.push("业绩预告需有足够样本，且至少 60% 的公司报喜。");
-  }
-  return h("div",{class:"panel"},heading,
-    checkpoint("先看风险有没有降下来",alerts.length?"仍需警惕":"未触发警戒",
-      reset.length?reset.join("；")+"。"+(reset.length>1?"这些条件要同时满足。":""):"本期没有触发警戒项。这不代表不会下跌。",alerts.length?"wait":"ok"),
-    checkpoint("什么时候能研究第一批？",checks.first?"已满足":"条件未齐",
-      checks.first?"价格与机会分达标，两个指数也没有同时低于20日均价。":(alerts.length?"先解除警戒。":"")+(blockers.length?blockers.join("；")+"。":"其余首批条件已经满足。"),checks.first?"ok":""),
-    checkpoint("什么情况再评估第二批？",checks.second?"已满足":"仍需观察",
-      checks.second?"首批条件、两个指数的走势和盈利检查均通过。仍要核对具体公司的财报。":"先满足首批条件，还要看机会分、两个大盘指数和企业经营能否一起改善。",checks.second?"ok":"",
-      further.length>0&&h("details",null,h("summary",null,`还有 ${further.length} 项额外条件待确认`),h("ul",{class:"fine"},further.map(text=>h("li",null,text))))),
-    h("details",null,h("summary",null,"查看完整警戒与收缩规则"),
-      h("ul",{class:"fine"},
-        h("li",null,"警戒：风险分≥6.5、全指市盈率≥20.2倍、市场融资余额20日降幅≥8%、两个指数均低于20和60日均价、交易过度集中。任一项就触发。"),
-        h("li",null,"过度集中：单行业近5日成交占比>18%、泛科技合计>40%、热门指数比250日均价高出40%以上（不含40%）。任何一项超过界线都算。"),
-        h("li",null,"收缩：两个指数都低于20日均价，且符合下列任一项：风险分≥8.5；交易过度集中并且样本基金4周或6周净赎回至少800亿元；两个指数还低于60日均价且融资余额20日降幅≥8%。"),
-        h("li",null,"模型先查数据，再检查收缩和警戒。风险解除后才考虑第一批或第二批；条件未齐则观察。门槛是复盘假设，不是市场规律。"))));
-}
-
-function actions(view){
-  return h("section",{id:"actions",class:"wrap actions"},tasks(view),watch(view));
-}
-
 function moneyTest(){
   const fields=[
     ["组合总额（元）",100000],["能承受的损失（元）",3000],
@@ -314,30 +153,6 @@ function moneyTest(){
     h("div",{class:"fields"},fields.map(([title],index)=>h("label",null,title,inputs[index]))),
     h("div",{class:"between"},h("label",{for:"drop"},"假设这个行业整体下跌"),label),percent,outcome,
     h("p",{class:"fine"},"默认是虚构示例。只算该行业，假设其他资产不变，不含杠杆、成本和税费。输入只在本页计算，不保存、不上传。"));
-}
-
-function position(view){
-  const {data,blocked}=view;
-  const layers={
-    safe_bond:["短债和现金类资产","用于保留流动性，短债也会波动。","#829b9a"],
-    dividend:["长期分红仓","看公司的现金流能否持续覆盖分红。","#1a8b74"],
-    swing:["灵活调整的部分","分批观察市场变化，不因同一信号反复操作。","#dd903f"],
-    global:["其他市场与资产","分散单一市场风险，不等于保本。","#8276a2"]
-  };
-  const rows=data.position.layers.map(item=>({key:item.key,weight:item.weight,amount:parseFloat(item.weight)}));
-  const show=!blocked&&rows.every(item=>layers[item.key]&&item.amount>=0)&&rows.reduce((sum,item)=>sum+item.amount,0)===100;
-  const amount=key=>rows.find(item=>item.key===key)?.weight;
-  return h("section",{id:"position",class:"wrap"},
-    h("h2",null,"用自己的数字，算一算能否承受"),
-    h("p",{class:"lede"},"先估算一次下跌的影响，再看模型怎么分配资金。两者互不影响，看板不知道你的实际持仓。"),
-    h("div",{class:"portfolio"},moneyTest(),h("div",{class:"panel scenario"},
-      h("h3",null,"模型举例：每 100 元如何分配"),
-      show?[h("p",null,`“${data.regime.name}”情景下，中资股票占 ${data.position.china_equity}，包括 ${amount("dividend")} 长期分红仓和 ${amount("swing")} 灵活仓。`),
-        h("div",{class:"stacked","aria-hidden":"true"},rows.map(item=>h("span",{style:`width:${item.amount}%;background:${layers[item.key][2]}`}))),
-        rows.map(({key,amount})=>h("div",{class:"layer"},h("div",{class:"between"},h("b",null,h("i",{class:"swatch",style:"background:"+layers[key][2]}),layers[key][0]),
-          h("strong",{class:"num"},amount+" 元")),h("div",{class:"muted small"},layers[key][1]))),
-        h("p",{class:"fine"},"以上是占总资产的模型比例，不是每次买卖金额，也不是个人目标。比例未经完整历史回测。")]:
-        h("p",null,"本期数据不全、已过期或没有可靠的比例，暂不展示分配示例。你仍可以独立进行亏损试算。"))));
 }
 
 const questionText={
@@ -654,11 +469,13 @@ async function main(){
     if(!response.ok) throw new Error("HTTP "+response.status);
     const data=await response.json();
     const view=viewFor(data);
-    document.title=`${data.regime.name} · A股复盘簿`;
+    document.title="配置复盘簿 · A股与港股";
     const chapters=[];
     if(data.demo||view.stale) chapters.push(h("div",{class:"ribbon",role:"status"},data.demo?"这是演示数据，不反映真实市场。":"本期时间异常或超过36小时没有更新，仅展示历史判断。"));
-    chapters.push(hero(view),actions(view),scorecards(view),position(view),evidence(view),
+    chapters.push(rotationDesk(view),evidence(view),
       h("section",{class:"wrap",id:"details"},h("h2",null,"展开查看完整资料"),
+        drawer("macro-checks","宏观风险与机会评分","只作背景参考",scorecards(view)),
+        drawer("stress","行业下跌试算","独立示例",moneyTest()),
         news(data),indices(data),flows(data),macro(data),trend(data)),
       audit(view),
       h("footer",null,h("div",{class:"wrap"},

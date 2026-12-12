@@ -88,7 +88,7 @@ class PublisherTests(unittest.TestCase):
             old.write_text("{}")
             files = write_site_files(site, payload, template_dir=TEMPLATE_DIR, archive=True, keep_archive_days=30)
             self.assertIn("data/latest.json", files)
-            for asset in ("dashboard.css", "dashboard.js"):
+            for asset in ("dashboard.css", "rotation.css", "rotation.js", "desk.js", "dashboard.js"):
                 self.assertIn(asset, files)
                 self.assertEqual((site / asset).read_text("utf-8"), (TEMPLATE_DIR / asset).read_text("utf-8"))
             self.assertTrue((site / "index.html").exists() and (site / ".nojekyll").exists())

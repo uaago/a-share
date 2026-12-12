@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .app import main as run_monitor
 from .publisher import write_site_files
+from .rotation import collect_rotation
 from .storage import MonitorStorage
 
 
@@ -52,6 +53,9 @@ def main():
             return result
     payload = json.loads((output / "data/latest.json").read_text(encoding="utf-8"))
     validate(payload)
+    if not args.snapshot:
+        payload["rotation"] = collect_rotation()
+        write_site_files(output, payload, template_dir=template)
     print("Dashboard:", payload["generated_at"], "metrics:", len(payload["metrics"]))
     return 0
 

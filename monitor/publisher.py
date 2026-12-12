@@ -212,7 +212,7 @@ def write_site_files(
     template_dir = Path(template_dir)
     written: list[str] = []
 
-    for filename in ("index.html", "dashboard.css", "dashboard.js"):
+    for filename in ("index.html", "dashboard.css", "rotation.css", "rotation.js", "desk.js", "dashboard.js"):
         source = template_dir / filename
         if not source.is_file():
             raise PublishError(f"找不到页面模板: {source}")
