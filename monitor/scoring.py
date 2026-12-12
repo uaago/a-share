@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import math
+import re
+from datetime import date, datetime
 
 from .models import (
     DimensionScore,
@@ -20,7 +22,7 @@ from .models import (
 
 def _val(metrics: dict[str, MetricPoint], mid: str) -> float | None:
     pt = metrics.get(mid)
-    if pt is None or not pt.available:
+    if pt is None or not pt.available or not math.isfinite(pt.value):
         return None
     return pt.value
 
@@ -150,7 +152,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
         )
     )
 
-    # ── B3: ③ 国家队托底（2分） ──────────────────────────────────────────
+    # ── B3: ③ 宽基ETF净申购（2分） ──────────────────────────────────────────
     flow_4w = _val(metrics, "nt_flow_4w_yi")
     flow_2w = _val(metrics, "nt_flow_2w_yi")
     b3_ids = ["nt_flow_2w_yi", "nt_flow_4w_yi", "nt_flow_6w_yi", "nt_vol_spike_ratio"]
@@ -180,7 +182,7 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
     dims.append(
         DimensionScore(
             code="B3",
-            name="③ 国家队托底 (6大ETF高频追踪)",
+            name="③ 宽基ETF净申购 (6大ETF高频追踪)",
             score=b3_score,
             max_score=2.0,
             light=b3_light,
@@ -365,13 +367,13 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
 
     total = round(sum(d.score for d in dims), 1)
     if total >= 9.5:
-        label, color = "极度恐慌区（满格重击买点）", "#15803d"
+        label, color = "高机会读数（须核验风险）", "#15803d"
     elif total >= 8.5:
-        label, color = "左侧重击建仓区（分3-4批加满）", "#16a34a"
+        label, color = "机会候选（等待验证）", "#16a34a"
     elif total >= 6.5:
-        label, color = "小批定投试探区（守纪律不梭哈）", "#d97706"
+        label, color = "进入估值复核区", "#d97706"
     else:
-        label, color = "守子弹磨底期（严守底仓与35%+短债）", "#475569"
+        label, color = "机会证据不足", "#475569"
 
     return ScorecardResult(
         card_type="bottom",
@@ -441,7 +443,7 @@ def score_top_card(
         )
     )
 
-    # ── T2: ② 国家队与大资金撤退（3分·核心） ──────────────────────────────
+    # ── T2: ② 宽基ETF净赎回（3分·核心） ──────────────────────────────
     flow_4w = _val(metrics, "nt_flow_4w_yi")
     flow_6w = _val(metrics, "nt_flow_6w_yi")
     t2_ids = ["nt_flow_4w_yi", "nt_flow_6w_yi", "nt_flow_2w_yi"]
@@ -466,7 +468,7 @@ def score_top_card(
     dims.append(
         DimensionScore(
             code="T2",
-            name="② 国家队与大资金撤退 (核心)",
+            name="② 宽基ETF净赎回 (核心)",
             score=t2_score,
             max_score=3.0,
             light=t2_light,
@@ -621,19 +623,19 @@ def score_top_card(
     resonance = (t1_score >= 3.0) and (t2_score >= 3.0) and broken_ma20
     resonance_detail = ""
     if resonance:
-        resonance_detail = "已触发三重红灯共振：①高频拥挤满灯(3/3) + ②国家队大额撤退满灯(3/3) + 宽基跌破20日均线！"
+        resonance_detail = "已触发三重红灯共振：①高频拥挤满灯(3/3) + ②宽基ETF大额净赎回满灯(3/3) + 宽基跌破20日均线！"
     elif t1_score >= 3.0:
         resonance_detail = (
-            f"单核警示：①高频筹码拥挤已满灯(3/3)，但②国家队撤退({t2_score:.1f}/3)未满灯；"
-            f"当前宽基{'已跌破' if broken_ma20 else '守住'}MA20，严防结构性抱团踩踏！"
+            f"单核警示：①高频筹码拥挤已满灯(3/3)，但②宽基ETF净赎回({t2_score:.1f}/3)未满灯；"
+            f"当前宽基{'已跌破' if broken_ma20 else '未确认跌破'}MA20，严防结构性抱团踩踏！"
         )
 
     if total >= 8.5 or resonance:
-        label, color = "红灯清仓区（波段仓 100% 清零！）", "#b91c1c"
+        label, color = "高风险读数（复核破位）", "#b91c1c"
     elif total >= 6.5:
-        label, color = "黄灯过热警戒区（停止买进，波段仓机械减半！）", "#d97706"
+        label, color = "过热预警（核对集中度）", "#d97706"
     else:
-        label, color = "逃顶未触发（保持结构风控，防范局部拥挤）", "#334155"
+        label, color = "综合风险未达阈值（不代表安全）", "#334155"
 
     return ScorecardResult(
         card_type="top",
@@ -648,147 +650,86 @@ def score_top_card(
     )
 
 
+def _recent(period: str, today: date, days: int) -> bool:
+    dates = re.findall(r"(\d{4})[-年](\d{1,2})(?:[-月](\d{1,2}))?", period or "")
+    if not dates:
+        return False
+    year, month, day = dates[-1]
+    try:
+        observed = date(int(year), int(month), int(day or 1))
+    except ValueError:
+        return False
+    return 0 <= (today - observed).days <= days
+
+
 def map_position_blueprint(
-    bottom: ScorecardResult,
-    top: ScorecardResult,
-    metrics: dict[str, MetricPoint],
+    bottom: ScorecardResult, top: ScorecardResult, metrics: dict[str, MetricPoint],
+    indices: list[IndexSnapshot] | None = None,
 ) -> PositionBlueprint:
-    """严格按手册第 2.1 / 2.2 节映射四层哑铃+赔率动态仓位。"""
-    pe_all = _val(metrics, "csi_all_pe")
-    dy_300 = _val(metrics, "hs300_dy")
-    cn10y = _val(metrics, "cn10y_yield")
-    t1_full = any(d.code == "T1" and d.score >= 3.0 for d in top.dimensions)
-    t2_full = any(d.code == "T2" and d.score >= 3.0 for d in top.dimensions)
-
-    common_rules: list[str] = []
-    if cn10y is not None and cn10y < 1.85:
-        common_rules.append(
-            f"短债红线：当前 10Y 国债收益率仅 {cn10y:.2f}%，长久期国债 ETF 严控 ≤ 债仓 20%，防范利率反弹及潜在利息税冲击。"
-        )
-    if t1_full and not t2_full:
-        common_rules.append(
-            "结构去拥挤提醒：申万单行业/泛科技 TMT 成交拥挤已触红线，绝不追高拥挤科技单票，波段仓坚守沪深300/中证A500宽基。"
-        )
-    common_rules.append("第四层全球卫星（10%–20%）：严守场内溢价 ≤ 2%，黄金 ETF ≤ 5%，优先场外低费率定投。")
-
-    # 1. 泡沫清仓区（最高优先级风控）
-    if top.total_score >= 8.5 or top.resonance_triggered:
-        reason = top.resonance_detail if top.resonance_triggered else f"逃顶评分 {top.total_score:.1f}/12 ≥ 8.5"
-        return PositionBlueprint(
-            regime_name="泡沫清仓区（红灯退场）",
-            regime_badge="RED ALERT · 清仓退场",
-            regime_color="#b91c1c",
-            trigger_reason=reason,
-            layer1_safe_bond="50% – 55%（含全球15%合计防守65%-70%）",
-            layer2_dividend="15%",
-            layer3_valuation_swing="0%（清零！）",
-            layer4_global_satellite="15%",
-            total_china_equity="15%",
-            action_discipline=[
-                "严禁以“政策慢牛/这次不一样”为由推迟止盈，波段仓机械清零回中短债/货基！",
-                *common_rules,
-            ],
-        )
-
-    # 2. 过热警戒区
-    if top.total_score >= 6.5 or (pe_all is not None and pe_all >= 20.2) or t2_full:
-        reasons = []
-        if top.total_score >= 6.5:
-            reasons.append(f"逃顶评分 {top.total_score:.1f}/12 处于 6.5–8.0 黄灯区")
-        if pe_all is not None and pe_all >= 20.2:
-            reasons.append(f"中证全指 PE {pe_all:.2f}x ≥ 20.2x")
-        if t2_full:
-            reasons.append("国家队宽基 ETF 大额撤退单触发")
-        return PositionBlueprint(
-            regime_name="过热警戒区（黄灯减半）",
-            regime_badge="AMBER · 黄灯减半",
-            regime_color="#d97706",
-            trigger_reason="；".join(reasons),
-            layer1_safe_bond="50% – 55%",
-            layer2_dividend="20%",
-            layer3_valuation_swing="5% – 10%（波段仓机械减半）",
-            layer4_global_satellite="15%",
-            total_china_equity="25% – 30%",
-            action_discipline=[
-                "立即停止加仓，将第三层波段仓机械减半回中短债，把最后 10%-15% 铜板留给博傻资金。",
-                *common_rules,
-            ],
-        )
-
-    # 3. 极度恐慌区
-    if bottom.total_score >= 9.5 or (pe_all is not None and pe_all <= 14.5):
-        reason = (
-            f"底部评分 {bottom.total_score:.1f}/12 ≥ 9.5"
-            if bottom.total_score >= 9.5
-            else f"中证全指 PE {pe_all:.2f}x ≤ 14.5x 极值锚触发"
-        )
-        return PositionBlueprint(
-            regime_name="极度恐慌区（满格重击）",
-            regime_badge="DEEP VALUE · 满格重击",
-            regime_color="#15803d",
-            trigger_reason=reason,
-            layer1_safe_bond="15% – 20%",
-            layer2_dividend="25%",
-            layer3_valuation_swing="40% – 45%",
-            layer4_global_satellite="15%",
-            total_china_equity="65% – 70%",
-            action_discipline=[
-                "启动左侧满格重击：分 3–4 批买满沪深300 / 中证A500 ETF，仍保留最后 15% 救命现金且绝不加融资杠杆。",
-                *common_rules,
-            ],
-        )
-
-    # 4. 机会建仓区
-    if bottom.total_score >= 8.0 or (pe_all is not None and pe_all <= 16.0) or (dy_300 is not None and dy_300 >= 3.3):
-        reasons = []
-        if bottom.total_score >= 8.0:
-            reasons.append(f"底部评分 {bottom.total_score:.1f}/12 进入 8.0–9.0 建仓区")
-        if pe_all is not None and pe_all <= 16.0:
-            reasons.append(f"中证全指 PE {pe_all:.2f}x ≤ 16.0x")
-        if dy_300 is not None and dy_300 >= 3.3:
-            reasons.append(f"沪深300 股息率 {dy_300:.2f}% ≥ 3.3%")
-        return PositionBlueprint(
-            regime_name="机会建仓区（左侧分批）",
-            regime_badge="OPPORTUNITY · 左侧分批",
-            regime_color="#16a34a",
-            trigger_reason="；".join(reasons),
-            layer1_safe_bond="25% – 30%",
-            layer2_dividend="25%",
-            layer3_valuation_swing="30% – 35%",
-            layer4_global_satellite="15%",
-            total_china_equity="55% – 60%",
-            action_discipline=[
-                "按批次左侧建仓沪深300 / 中证A500 宽基，严禁一把梭哈，避开中证1000/2000 负盈利微盘。",
-                *common_rules,
-            ],
-        )
-
-    # 5. 中性震荡区（含 6.5–7.5 小批定投试探备注）
-    is_probe = bottom.total_score >= 6.5
-    regime_name = "中性偏低区（小批定投试探）" if is_probe else "中性震荡区（守子弹磨底期）"
-    badge = "NEUTRAL+ · 小批试探" if is_probe else "NEUTRAL · 守子弹磨底"
-    reason = f"底部评分 {bottom.total_score:.1f}/12 (<8.0) 且 逃顶评分 {top.total_score:.1f}/12 (<6.5)"
-    if t1_full:
-        reason += "（注意：高频行业拥挤单项已红灯，严控追高）"
-    return PositionBlueprint(
-        regime_name=regime_name,
-        regime_badge=badge,
-        regime_color="#2563eb" if is_probe else "#475569",
-        trigger_reason=reason,
-        layer1_safe_bond="35% – 45%",
-        layer2_dividend="20% – 25%",
-        layer3_valuation_swing="15% – 20%",
-        layer4_global_satellite="15%",
-        total_china_equity="35% – 45%",
-        action_discipline=[
-            (
-                "底部评分进入 6.5–7.5 区间，仅可小批定投试探，不轻易动用主子弹。"
-                if is_probe
-                else "严守红利底仓与 35%+ 中短债子弹，耐心等待底部评分 ≥ 8.5 或中证全指 PE ≤ 16.0x 再重击。"
-            ),
-            *common_rules,
-        ],
+    scores = {dim.code: dim.score for dim in bottom.dimensions + top.dimensions}
+    core = {item.code: item for item in indices or [] if item.code in ("000300", "000985")}
+    aligned = len(core) == 2 and bool(core["000300"].as_of) and core["000300"].as_of == core["000985"].as_of
+    ready = aligned and all(
+        all(value and math.isfinite(value) and value > 0 for value in (item.price, item.ma20, item.ma60))
+        for item in core.values()
     )
+    above = ready and all(item.price > item.ma20 for item in core.values())
+    below = ready and all(item.price < item.ma20 for item in core.values())
+    weak = below and all(item.price < item.ma60 for item in core.values())
+    trend = "双破20/60日线" if weak else "双破20日线" if below else "双站上20日线" if above else "分化" if ready else "缺数或日期不齐"
+    valuation = [_val(metrics, key) for key in ("csi_all_pe", "hs300_dy", "hs300_erp")]
+    complete = all(value is not None for value in valuation) and valuation[0] > 0 and valuation[1] >= 0
+    cheap = complete and scores["B1"] >= 1.5
+    earnings = _val(metrics, "earnings_positive_rate")
+    verified = (earnings is not None and 60 <= earnings <= 100
+                and metrics["earnings_positive_rate"].note != "voluntary_small_sample"
+                and scores["B6"] >= 1.5 and (_val(metrics, "pmi_mfg") or 0) >= 50)
+    margin = _val(metrics, "margin_20d_chg_pct")
+    deleveraging = margin is not None and margin <= -8
+    crowded = scores["T1"] >= 3
+    hot = top.total_score >= 6.5 or crowded or (valuation[0] or 0) >= 20.2
+    reason = (f"沪深300与中证全指：{trend}；估值{'达标' if cheap else '未达标' if complete else '缺数'}；"
+              f"景气与预告{'支持' if verified else '未确认'}；两融20日{f'{margin:+.1f}%' if margin is not None else '缺数'}。")
+    rules = ["政策表态与机构目标不加分；宽基ETF申赎不能识别交易者。",
+             "个股另核对每股自由现金流、资本回报与稀释；景气及预告不能替代财报。",
+             "比例仅作情景测算，非交易指令；同档不重复操作，先检查组合回撤预算。"]
+
+    def plan(name, color, swing, action):
+        equity = 20 + swing if swing is not None else None
+        return PositionBlueprint(
+            regime_name=name, regime_badge="低β情景 · " + name, regime_color=color,
+            trigger_reason=f"机会 {bottom.total_score}/12，风险 {top.total_score}/12。" + reason,
+            layer1_safe_bond=f"{85 - equity}%" if equity is not None else "待核验",
+            layer2_dividend="20%" if equity is not None else "待核验",
+            layer3_valuation_swing=f"{swing}%" if equity is not None else "待核验",
+            layer4_global_satellite="15%" if equity is not None else "待核验",
+            total_china_equity=f"{equity}%" if equity is not None else "待核验",
+            action_discipline=[action, *rules],
+        )
+
+    for item in indices or []:
+        if item.code not in ("000688", "399006", "000852") or not ready or item.as_of != core["000300"].as_of:
+            continue
+        if item.ma20 and item.ma60 and 0 < item.price < min(item.ma20, item.ma60):
+            rules.append(f"{item.name}低于20及60日线，宽基修复不代表该风格修复，单独复核风险。")
+    required = {"sw1_top1_5d_share": "行业5日成交占比", "nt_flow_4w_yi": "ETF四周申赎",
+                "ashare_turnover_250d_pct": "成交分位", "margin_20d_chg_pct": "两融20日变化"}
+    missing = [name for key, name in required.items() if _val(metrics, key) is None]
+    if missing or not complete or not ready:
+        reason += " 缺项：" + "、".join(missing + ([] if complete else ["估值"]) + ([] if ready else ["双宽基均线"]))
+        if weak or deleveraging or hot:
+            rules.insert(0, "已有风险信号，先复核集中度与杠杆，不因缺数解除警戒。")
+        return plan("风险待核验" if weak or deleveraging or hot else "数据待核验", "#d97706", None,
+                    "数据不全，不推算仓位；缺项恢复前暂停依此模型扩仓。")
+    if below and (top.total_score >= 8.5 or top.resonance_triggered or (weak and deleveraging)):
+        return plan("风险收缩", "#b91c1c", 0, "高热破位或双弱叠加去杠杆，复核剩余波段风险，不据此清空长期仓。")
+    if hot or deleveraging or weak:
+        return plan("风险警戒", "#d97706", 5, "暂停扩仓，先复核拥挤行业和融资暴露，分批回收超预算风险。")
+    if cheap and bottom.total_score >= 8.5 and above and verified:
+        return plan("修复确认", "#15803d", 25, "估值、趋势与景气代理一致；复核现金流后再分批评估第二档。")
+    if cheap and bottom.total_score >= 6.5 and not below:
+        return plan("低估试探", "#16755a", 15, "只评估首批；双宽基站回20日线且景气支持前不升档。")
+    return plan("观察", "#475569", 10, "不因单一低PE或政策新闻扩仓；观察估值和市场修复。")
 
 
 def evaluate_hk_sniper_switch(metrics: dict[str, MetricPoint]) -> HkSniperStatus:
@@ -846,7 +787,7 @@ def build_paradigm_checks(metrics: dict[str, MetricPoint]) -> list[ParadigmCheck
         ParadigmCheckItem(
             name="1. 企业景气与盈利现金流代理 (制造业PMI / PPI)",
             current_reading=f"PMI {_fmt_metric_inline(metrics, 'pmi_mfg')} | PPI {_fmt_metric_inline(metrics, 'ppi_yoy')}",
-            threshold_rule="制造业PMI连续站稳≥50.5 + 工业账期从71.6天连续两季下行",
+            threshold_rule="本期制造业PMI≥50.5（未验证账期与现金流）",
             passed=(pmi_pt.value >= 50.5) if (pmi_pt and pmi_pt.available) else None,
             as_of=pmi_pt.evidence.as_of if pmi_pt else "-",
             source_name=pmi_pt.evidence.source_name if pmi_pt else "国家统计局",
@@ -860,7 +801,7 @@ def build_paradigm_checks(metrics: dict[str, MetricPoint]) -> list[ParadigmCheck
         ParadigmCheckItem(
             name="2. 内生信用与居民内需代理 (M1-M2剪刀差 / 社零)",
             current_reading=f"M1-M2 {_fmt_metric_inline(metrics, 'm1_m2_scissors')} | 社零 {_fmt_metric_inline(metrics, 'retail_yoy')}",
-            threshold_rule="住户贷结束净缩表 + 社零回升≥5% + M1-M2剪刀差转正",
+            threshold_rule="社零同比≥5% 且 M1-M2≥0（不判断住户贷）",
             passed=(
                 (ret_pt.value >= 5.0 and m1m2_pt.value >= 0.0)
                 if (ret_pt and ret_pt.available and m1m2_pt and m1m2_pt.available)
@@ -877,8 +818,8 @@ def build_paradigm_checks(metrics: dict[str, MetricPoint]) -> list[ParadigmCheck
         ParadigmCheckItem(
             name="3. 盈利广度代理 (A股业绩预告预喜率)",
             current_reading=_fmt_metric_inline(metrics, "earnings_positive_rate"),
-            threshold_rule="全A归母净利中位数站上+5%且业绩预告预喜率持续≥60%",
-            passed=(pred_pt.value >= 60.0) if (pred_pt and pred_pt.available) else None,
+            threshold_rule="本期预告预喜率≥60%（自愿小样本不判断）",
+            passed=(pred_pt.value >= 60.0) if (pred_pt and pred_pt.available and pred_pt.note != "voluntary_small_sample") else None,
             as_of=pred_pt.evidence.as_of if pred_pt else "-",
             source_name=pred_pt.evidence.source_name if pred_pt else "东方财富业绩预告",
             source_url=pred_pt.evidence.source_url if pred_pt else "https://data.eastmoney.com/bbsj/yjyg.html",
@@ -891,10 +832,10 @@ def build_paradigm_checks(metrics: dict[str, MetricPoint]) -> list[ParadigmCheck
         ParadigmCheckItem(
             name="4. 外资与离岸预期代理 (FXI/KWEB/ASHR & 南向资金)",
             current_reading=f"离岸ETF 20日 {_fmt_metric_inline(metrics, 'offshore_etf_20d_chg')} | 南向20日 {_fmt_metric_inline(metrics, 'southbound_20d_yi')}",
-            threshold_rule="外资主动基金停止流出 + 离岸ETF趋势转强 + ERB持续转正",
+            threshold_rule="离岸ETF 20日涨幅≥3% 且南向20日净流入>200亿（非外资流量）",
             passed=(
-                (off_pt.value >= 3.0 and (sb_pt is None or not sb_pt.available or sb_pt.value > 200.0))
-                if (off_pt and off_pt.available)
+                (off_pt.value >= 3.0 and sb_pt.value > 200.0)
+                if (off_pt and off_pt.available and sb_pt and sb_pt.available)
                 else None
             ),
             as_of=off_pt.evidence.as_of if off_pt else "-",
@@ -918,11 +859,20 @@ def evaluate_framework_report(
     warnings: list[str],
 ) -> FrameworkReport:
     """将全量实时指标输入双面评分卡，生成完整的结构化打分报告。"""
-    bottom_card = score_bottom_card(metrics)
-    top_card = score_top_card(metrics, indices)
-    position_plan = map_position_blueprint(bottom_card, top_card, metrics)
+    today = generated_at.date()
+    limits = {"earnings_positive_rate": 150, "pmi_mfg": 80, "retail_yoy": 80,
+              "ppi_yoy": 80, "cpi_yoy": 80, "m1_m2_scissors": 80}
+    usable = {key: point for key, point in metrics.items() if point.status == "live" and _val(metrics, key) is not None
+              and _recent(point.evidence.as_of, today, limits.get(key, 7))}
+    current = [item for item in indices if _recent(item.as_of, today, 7)]
+    excluded = sorted(key for key, point in metrics.items() if point.available and key not in usable)
+    if excluded:
+        warnings = [*warnings, "双评分排除降级、缓存或日期不合格数据：" + "、".join(excluded)]
+    bottom_card = score_bottom_card(usable)
+    top_card = score_top_card(usable, current)
+    position_plan = map_position_blueprint(bottom_card, top_card, usable, current)
     hk_sniper = evaluate_hk_sniper_switch(metrics)
-    paradigm_checks = build_paradigm_checks(metrics)
+    paradigm_checks = build_paradigm_checks(usable)
 
     return FrameworkReport(
         generated_at=generated_at,

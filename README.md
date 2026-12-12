@@ -2,7 +2,25 @@
 
 个人复盘工具，不是投资建议，也不预报点位。
 
-这个仓库一开始是空的：只创建了 GitHub 仓库，并没有把代码推上来。现在这两部分都在。
+**[打开每日看板](https://uaago.github.io/a-share/)** · [检查运行记录 / 手动刷新](https://github.com/uaago/a-share/actions/workflows/pages.yml) · [在线数据](https://uaago.github.io/a-share/data/latest.json)
+
+## 每日看板
+
+Pages 首页展示 Python 监控器的最新评分、风险状态、指数与指标来源。下方的批次纪律台仍是独立的界面源码，不是本次部署的页面。
+
+- GitHub Actions 按北京时间每天 20:30（UTC 12:30）启动，包括周末。排队和采集需要时间。页首分开标注生成时间与沪深300行情日期，休市日行情可能不变。
+- 立即更新：打开运行记录，点 **Run workflow**，选 `main`，确认运行。等待 `build`、`deploy` 成功后刷新看板。未采到有效指标或缺少核心宽基时，发布失败，站点保留上一版。
+- `site/data/latest.json` 是本地首次发布的基准快照。云端更新只部署静态产物，不向仓库回写每日行情。历史分数和 ETF 份额通过 Actions 缓存延续，缓存被清除后从基准快照恢复，并非永久归档。
+- 仓库 Settings → Pages → Source 使用 GitHub Actions。公开仓库长期无活动时检查定时工作流是否仍启用。不需要 Azure、个人令牌或 SMTP 密码。
+
+从仓库根目录使用 Python 3.12，不需要第三方包：
+
+```bash
+python -m monitor.pages --snapshot
+python -m http.server 8000 --bind 127.0.0.1 --directory nightly_site
+```
+
+在浏览器访问 http://127.0.0.1:8000/ 。重新联网采集用 `python -m monitor.pages`，不发邮件。如需发布新的本地快照，核对 `nightly_site/data/latest.json` 后只将该 JSON 同步到 `site/data/latest.json`，推送到 main 即触发部署。不要上传本地数据库、日志或 .env。
 
 ## 批次纪律台
 
@@ -32,8 +50,7 @@ A 股是封闭市场，牛短熊长。估值（全指 PE、沪深300 股息、ER
 本地跑监控：
 
 ```bash
-cd monitor
-python3 main.py
+python3 -m monitor.main --nightly-update --no-publish
 ```
 
 ## 说明

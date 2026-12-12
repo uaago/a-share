@@ -36,7 +36,7 @@ from monitor.scoring import (
 )
 from monitor.storage import MonitorStorage
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parent
 
 
 def _mp(
@@ -68,6 +68,22 @@ def _mp(
 
 
 class FrameworkMonitorTests(unittest.TestCase):
+    def test_signal_quality_and_policy_independence(self):
+        flow = _mp("nt_flow_4w_yi", "national_team", "ETF", 900)
+        crowd = _mp("sw1_top1_5d_share", "crowding", "成交占比", 28)
+        crowd.status = "fallback"
+        pmi = _mp("pmi_mfg", "earnings", "PMI", 51)
+        pmi.evidence.as_of = "2026年10月份"
+        report = evaluate_framework_report(
+            generated_at=datetime(2026, 12, 12, tzinfo=LOCAL_TZ), trigger_label="test",
+            indices=[], etf_flows=[], top_industries=[], metrics={point.metric_id: point for point in (flow, crowd, pmi)},
+            policy_news=["稳市"], institution_news=["看多"], warnings=[],
+        )
+        self.assertEqual(report.bottom_card.dimensions[2].score, 0)
+        self.assertEqual(report.top_card.dimensions[0].score, 0)
+        self.assertTrue(report.paradigm_checks[0].passed)
+        self.assertEqual(report.position_plan.total_china_equity, "待核验")
+
     def test_rolling_erp_zscore_calculation(self):
         # 构造 30 个历史点，最后一点 PE 显著下降 -> ERP 明显升高 -> Z-Score > 1.5
         pe_series = [(f"2026-01-{i:02d}", 13.0 + (i % 3) * 0.2) for i in range(1, 30)]
@@ -113,9 +129,24 @@ class FrameworkMonitorTests(unittest.TestCase):
         t_calm = score_top_card(panic_metrics, [])
         self.assertGreaterEqual(b_panic.total_score, 11.0)
         plan = map_position_blueprint(b_panic, t_calm, panic_metrics)
-        self.assertIn("极度恐慌区", plan.regime_name)
-        self.assertEqual(plan.total_china_equity, "65% – 70%")
-        self.assertTrue(any("10Y 国债收益率" in r for r in plan.action_discipline))
+        self.assertEqual(plan.total_china_equity, "待核验")
+        panic_metrics["margin_20d_chg_pct"] = _mp("margin_20d_chg_pct", "crowding", "两融", -2)
+        indices = [IndexSnapshot("1." + code, code, code, "宽基", 110, 0, 0, ma20=100, ma60=105,
+                                 as_of="2026-11-26") for code in ("000300", "000985")]
+        def scenario():
+            return map_position_blueprint(score_bottom_card(panic_metrics), score_top_card(panic_metrics, indices),
+                                          panic_metrics, indices)
+
+        self.assertEqual(scenario().regime_name, "修复确认")
+        panic_metrics["earnings_positive_rate"].note = "voluntary_small_sample"
+        self.assertEqual(scenario().regime_name, "低估试探")
+        for item in indices:
+            item.price = 90
+        self.assertEqual(scenario().regime_name, "风险警戒")
+        panic_metrics["margin_20d_chg_pct"].value = -10
+        self.assertEqual(scenario().regime_name, "风险收缩")
+        indices[0].as_of = "2026-11-25"
+        self.assertEqual(scenario().total_china_equity, "待核验")
 
         # 2) 中性震荡区（模拟手册 2026-11-26 基准状态）
         neutral_metrics = {
@@ -143,8 +174,7 @@ class FrameworkMonitorTests(unittest.TestCase):
         t_neu = score_top_card(neutral_metrics, [])
         self.assertEqual(b_neu.total_score, 6.0)
         plan_neu = map_position_blueprint(b_neu, t_neu, neutral_metrics)
-        self.assertIn("中性震荡区", plan_neu.regime_name)
-        self.assertEqual(plan_neu.total_china_equity, "35% – 45%")
+        self.assertEqual(plan_neu.total_china_equity, "待核验")
 
     def test_top_scorecard_2026_07_peak_and_ma20_resonance(self):
         # 复现手册 2026-07 大顶回测：T1=3 + T2=3 + T3=2 + T4=1.5 + T5=0 = 9.5/12 + 跌破MA20共振
@@ -170,9 +200,19 @@ class FrameworkMonitorTests(unittest.TestCase):
         b_peak = score_bottom_card(peak_metrics)
         self.assertEqual(t_peak.total_score, 9.5)
         self.assertTrue(t_peak.resonance_triggered)
-        plan = map_position_blueprint(b_peak, t_peak, peak_metrics)
-        self.assertIn("泡沫清仓区", plan.regime_name)
-        self.assertIn("0%", plan.layer3_valuation_swing)
+        self.assertEqual(map_position_blueprint(b_peak, t_peak, peak_metrics).total_china_equity, "待核验")
+        for key, value in (("hs300_dy", 2), ("hs300_erp", 4), ("margin_20d_chg_pct", 5)):
+            peak_metrics[key] = _mp(key, "valuation", key, value)
+        broken_300.ma60 = 4400
+        broken_300.as_of = "2026-07-01"
+        broad = IndexSnapshot("1.000985", "000985", "全指", "宽基", 110, 0, 0, ma20=100, ma60=95,
+                              as_of=broken_300.as_of)
+        plan = map_position_blueprint(b_peak, t_peak, peak_metrics, [broken_300, broad])
+        self.assertEqual(plan.regime_name, "风险警戒")
+        broad.price = 99
+        plan = map_position_blueprint(b_peak, t_peak, peak_metrics, [broken_300, broad])
+        self.assertEqual(plan.regime_name, "风险收缩")
+        self.assertEqual(plan.layer3_valuation_swing, "0%")
 
     def test_hk_sniper_switch(self):
         m_off = {
@@ -354,6 +394,7 @@ class FrameworkMonitorTests(unittest.TestCase):
 
     def test_daemon_tick_sends_once_on_scheduled_day_and_saves_json(self):
         config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        config["publish"]["enabled"] = False  # 测试绝不触碰真实的 Pages 仓库
         mail_cfg = MailConfig("smtp.qq.com", 465, "u@qq.com", "code", "to@qq.com")
         thu_slot = datetime(2026, 11, 26, 20, 35, tzinfo=LOCAL_TZ)
         fake_metrics = {"csi_all_pe": _mp("csi_all_pe", "valuation", "全指PE", 18.3)}

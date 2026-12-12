@@ -27,7 +27,7 @@ from .news import NewsItem
 CATEGORY_LABELS = {
     "valuation": "① 校准估值锚与3Y滚动ERP",
     "crowding": "② 筹码出清度与高频拥挤代理",
-    "national_team": "③ 国家队宽基ETF份额追踪",
+    "national_team": "③ 样本宽基ETF份额追踪",
     "sentiment": "④ 市场情绪冰点与博傻代理",
     "liquidity": "⑤ 内外流动性与分母变量",
     "hk_switch": "⑥ 港股极值反手狙击开关",
@@ -65,9 +65,9 @@ def load_mail_config(env_path: Path) -> MailConfig:
     return MailConfig(
         smtp_host=os.environ.get("SMTP_HOST", "smtp.qq.com"),
         smtp_port=int(os.environ.get("SMTP_PORT", "465")),
-        smtp_user=os.environ.get("SMTP_USER", "3132952116@qq.com"),
+        smtp_user=os.environ.get("SMTP_USER", ""),
         smtp_auth_code=os.environ.get("SMTP_AUTH_CODE", ""),
-        mail_to=os.environ.get("MAIL_TO", "3132952116@qq.com"),
+        mail_to=os.environ.get("MAIL_TO", os.environ.get("SMTP_USER", "")),
         from_name=os.environ.get("MAIL_FROM_NAME", "低β中国权益框架打分助手"),
     )
 
@@ -406,6 +406,7 @@ def _render_full_provenance_audit_table(metrics: dict[str, MetricPoint]) -> str:
 def build_framework_email(
     report: FrameworkReport,
     score_history: list[tuple[str, float, float, str]] | None = None,
+    site_url: str = "",
 ) -> tuple[str, str, str]:
     """构建完整的 HTML + 纯文本可审计打分邮件。"""
     ts_str = report.generated_at.strftime("%Y-%m-%d %H:%M")
@@ -447,21 +448,26 @@ def build_framework_email(
         f"<div style='font-size:12px;color:#94a3b8;'>低β时代中国权益投资交易框架 V2.1 · 自动化高频量化评分与源头审计系统</div>"
         f"<h2 style='margin:6px 0 4px 0;font-size:20px;color:#ffffff;'>{html.escape(p.regime_name)} "
         f"<span style='background:{p.regime_color};color:#fff;font-size:12px;padding:3px 9px;border-radius:12px;vertical-align:middle;'>{html.escape(p.regime_badge)}</span></h2>"
-        f"<div style='font-size:12px;color:#cbd5e1;'>触发任务：{html.escape(report.trigger_label)} · 生成时间：{ts_str} (北京时间) · 定时推送：每周一 / 周四 / 周日</div>"
+        + (
+            f"<div style='margin-top:6px;font-size:12px;'><a href='{html.escape(site_url)}' style='color:#7dd3fc;'>在线可视化版（含历史轨迹与全量溯源）</a></div>"
+            if site_url
+            else ""
+        )
+        + f"<div style='font-size:12px;color:#cbd5e1;'>触发任务：{html.escape(report.trigger_label)} · 生成时间：{ts_str} (北京时间) · 定时推送：每周一 / 周四 / 周日</div>"
         f"</div>"
         # Summary KPI Cards
         "<div style='border:1px solid #cbd5e1;border-top:none;padding:14px 18px;background:#f8fafc;'>"
         "<table style='width:100%;border-collapse:collapse;'><tr>"
         f"<td style='width:33%;padding:10px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {b.signal_color};'>"
-        f"<div style='font-size:12px;color:#64748b;'>抄底综合评分 (买点 ≥8.5 重击)</div>"
+        f"<div style='font-size:12px;color:#64748b;'>抄底综合评分 (≥8.5 机会复核)</div>"
         f"<div style='font-size:24px;font-weight:bold;color:{b.signal_color};margin:4px 0;'>{b.total_score:.1f} <span style='font-size:13px;color:#64748b;'>/ 12</span></div>"
         f"<div style='font-size:12px;color:#334155;'>{html.escape(b.signal_label)}</div></td>"
         f"<td style='width:33%;padding:10px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {t.signal_color};'>"
-        f"<div style='font-size:12px;color:#64748b;'>逃顶综合评分 (≥6.5减半 / ≥8.5清仓)</div>"
+        f"<div style='font-size:12px;color:#64748b;'>逃顶综合评分 (≥6.5 预警 / ≥8.5 高风险)</div>"
         f"<div style='font-size:24px;font-weight:bold;color:{t.signal_color};margin:4px 0;'>{t.total_score:.1f} <span style='font-size:13px;color:#64748b;'>/ 12</span></div>"
         f"<div style='font-size:12px;color:#334155;'>{html.escape(t.signal_label)}</div></td>"
         f"<td style='width:34%;padding:10px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {p.regime_color};'>"
-        f"<div style='font-size:12px;color:#64748b;'>目标中资总权益仓位 (红利+波段)</div>"
+        f"<div style='font-size:12px;color:#64748b;'>情景中资总权益仓位 (红利+波段)</div>"
         f"<div style='font-size:22px;font-weight:bold;color:{p.regime_color};margin:4px 0;'>{html.escape(p.total_china_equity)}</div>"
         f"<div style='font-size:11.5px;color:#334155;'>红利底仓 {html.escape(p.layer2_dividend)} · 波段仓 {html.escape(p.layer3_valuation_swing)}</div></td>"
         "</tr></table>"
@@ -481,12 +487,12 @@ def build_framework_email(
         "</tbody></table>"
         f"<ul style='margin:8px 0 0 18px;padding:0;font-size:12px;color:#334155;'>{disc_items}</ul>"
         # Section 1 & 2: Dual Scorecards
-        "<h3 style='margin:20px 0 6px 0;font-size:15px;border-left:4px solid #16a34a;padding-left:8px;'>二、双面量化评分卡（全高频去滞后代理）</h3>"
+        "<h3 style='margin:20px 0 6px 0;font-size:15px;border-left:4px solid #16a34a;padding-left:8px;'>二、双面量化评分卡（混合频率代理）</h3>"
         + _render_scorecard(b, report.metrics)
         + _render_scorecard(t, report.metrics)
         # Section 3: High-frequency proxy details
-        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #2563eb;padding-left:8px;'>三、高频代理明细（国家队 ETF / 申万行业拥挤 / 港股狙击开关）</h3>"
-        + "<div style='font-size:13px;font-weight:bold;margin:8px 0 5px 0;'>3.1 国家队核心 6 只宽基 ETF 份额与净申赎监测（上交所/深交所官方源）</div>"
+        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #2563eb;padding-left:8px;'>三、高频代理明细（样本 ETF / 申万行业拥挤 / 港股狙击开关）</h3>"
+        + "<div style='font-size:13px;font-weight:bold;margin:8px 0 5px 0;'>3.1 样本 6 只宽基 ETF 份额与净申赎监测（上交所/深交所官方源）</div>"
         + _render_etf_table(report.etf_flows)
         + "<div style='font-size:13px;font-weight:bold;margin:14px 0 5px 0;'>3.2 申万一级 31 行业成交拥挤度排名 Top 8（单行业>18% 或 TMT>40% 亮红灯）</div>"
         + _render_industries_table(report.top_industries)
@@ -522,13 +528,17 @@ def build_framework_email(
     lines = [
         subject,
         f"生成时间：{ts_str} (北京时间) | 触发任务：{report.trigger_label}",
+    ]
+    if site_url:
+        lines.append(f"在线可视化版：{site_url}")
+    lines += [
         "",
         "=== 综合结论与四层动态仓位 ===",
         f"当前区间：{p.regime_name} ({p.regime_badge})",
         f"判定依据：{p.trigger_reason}",
         f"抄底总分：{b.total_score:.1f} / 12 ({b.signal_label})",
         f"逃顶总分：{t.total_score:.1f} / 12 ({t.signal_label})",
-        f"目标仓位：中资总权益 {p.total_china_equity} [红利底仓 {p.layer2_dividend} + 波段仓 {p.layer3_valuation_swing}] | 安全垫短债 {p.layer1_safe_bond} | 全球卫星 {p.layer4_global_satellite}",
+        f"情景示例：中资总权益 {p.total_china_equity} [红利底仓 {p.layer2_dividend} + 波段仓 {p.layer3_valuation_swing}] | 安全垫短债 {p.layer1_safe_bond} | 全球卫星 {p.layer4_global_satellite}",
         "",
         "=== 抄底综合评分卡 (满分 12 分) ===",
     ]
@@ -544,7 +554,7 @@ def build_framework_email(
     lines.append("=== 港股极值反手狙击开关 ===")
     lines.append(f"{hk.status_label} | {hk.summary}")
     lines.append("")
-    lines.append("=== 国家队核心宽基 ETF 份额与净申赎 ===")
+    lines.append("=== 样本宽基 ETF 份额与净申赎 ===")
     for e in report.etf_flows:
         f2 = f"{e.flow_2w_yi:+.1f}亿" if e.flow_2w_yi is not None else "N/A"
         f4 = f"{e.flow_4w_yi:+.1f}亿" if e.flow_4w_yi is not None else "N/A"

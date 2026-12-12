@@ -11,15 +11,17 @@ from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 import json
 import logging
+import math
 from pathlib import Path
 import signal
 import sys
 import time
 
-from .mailer import MailConfig, build_framework_email, load_mail_config, send_email
+from .mailer import MailConfig, build_framework_email, load_env_file, load_mail_config, send_email
 from .models import LOCAL_TZ, FrameworkReport
 from .news import NewsItem, collect_news, match_keywords, normalize_headline
 from .providers import collect_all_framework_data
+from .publisher import PublishError, build_site_payload, publish_report, write_site_files
 from .scoring import evaluate_framework_report
 from .storage import MonitorStorage
 
@@ -38,6 +40,8 @@ DEFAULT_SCHEDULE_WEEKDAYS = (0, 3, 6)  # 周一、周四、周日
 DEFAULT_SCHEDULE_TIME = "20:30"
 DEFAULT_SCHEDULE_WINDOW_MINS = 90
 NEWS_PER_CATEGORY = 4
+SITE_TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "site"
+HISTORY_POINTS_ON_SITE = 240
 NEWS_PRIORITY_KEYWORDS = {
     "policy": ("降准", "降息", "LPR", "特别国债", "平准基金", "印花税", "中长期资金", "政治局", "化债", "利息税", "美联储"),
     "institution": (
@@ -45,6 +49,10 @@ NEWS_PRIORITY_KEYWORDS = {
         "Goldman", "Morgan Stanley", "target", "overweight", "underweight",
     ),
 }
+
+
+class NightlyUpdateError(RuntimeError):
+    """本轮采集的数据不足以更新看板。"""
 
 
 def load_config(config_path: Path) -> dict:
@@ -214,9 +222,58 @@ def build_live_report(
     return report, used_news
 
 
+def _publish_enabled(config: dict) -> bool:
+    return bool((config.get("publish") or {}).get("enabled"))
+
+
+def _publish_site(
+    config: dict,
+    report: FrameworkReport,
+    storage: MonitorStorage,
+    *,
+    trigger_label: str,
+    archive: bool,
+) -> bool | None:
+    """返回是否产生新提交。发布失败返回 None，便于定时任务报告失败。"""
+    cfg = config.get("publish") or {}
+    try:
+        history = storage.recent_score_history(limit=int(cfg.get("history_points", HISTORY_POINTS_ON_SITE)))
+        payload = build_site_payload(report, score_history=history)
+        result = publish_report(
+            payload, cfg, template_dir=SITE_TEMPLATE_DIR, archive=archive, label=trigger_label
+        )
+    except (PublishError, OSError, ValueError) as exc:
+        LOGGER.error("页面发布失败（不影响邮件与归档）: %s", exc)
+        return None
+    except Exception as exc:  # 兜底：绝不让发布问题打断守护进程
+        LOGGER.exception("页面发布出现未预期异常: %s", exc)
+        return None
+    if not result["changed"]:
+        LOGGER.info("页面内容无变化，跳过提交")
+    else:
+        LOGGER.info(
+            "页面已提交 %s%s %s", result["commit"], "并推送" if result["pushed"] else "（未推送）", cfg.get("site_url", "")
+        )
+    return bool(result["changed"])
+
+
+def run_site_preview(config: dict, out_dir: Path, *, trigger_label: str = "本地预览") -> dict:
+    """不发邮件、不写库、不碰 git：实时采集后把页面与数据写到 out_dir，供本地浏览器预览。"""
+    storage = MonitorStorage(Path(":memory:"))
+    try:
+        report, _ = build_live_report(
+            config, storage, now=datetime.now(LOCAL_TZ), trigger_label=trigger_label, dry_run=True
+        )
+    finally:
+        storage.close()
+    payload = build_site_payload(report)
+    files = write_site_files(out_dir, payload, template_dir=SITE_TEMPLATE_DIR, archive=False)
+    return {"out_dir": str(out_dir), "files": files, "metrics": len(report.metrics)}
+
+
 def run_framework_report(
     config: dict,
-    mail_cfg: MailConfig,
+    mail_cfg: MailConfig | None,
     storage: MonitorStorage,
     *,
     dry_run: bool = False,
@@ -224,8 +281,11 @@ def run_framework_report(
     trigger_label: str = "手动即时汇总打分",
     report_key: str | None = None,
     latest_json_path: Path | None = None,
+    publish: bool = False,
+    publish_archive: bool = True,
+    site_out_dir: Path | None = None,
 ) -> dict:
-    """执行一次完整的汇总打分、本地归档并按需发信。"""
+    """执行一次完整的汇总打分、本地归档，并按需发信 / 发布 GitHub Pages 页面。"""
     now = datetime.now(LOCAL_TZ)
     today_str = now.strftime("%Y-%m-%d")
     report, used_news = build_live_report(
@@ -236,11 +296,22 @@ def run_framework_report(
         dry_run=dry_run,
         include_rss=True,
     )
+    if site_out_dir is not None and not any(
+        pt.value is not None and math.isfinite(pt.value) and pt.status in {"live", "fallback"}
+        for pt in report.metrics.values()
+    ):
+        raise NightlyUpdateError("本轮没有采到可用的新指标，保留上次看板和评分快照")
+
     summary_payload = serialize_report_summary(report)
-    history = [] if dry_run else storage.recent_score_history(limit=6)
-    subject, html_body, text_body = build_framework_email(report, score_history=history)
+    if dry_run or send_mail:
+        history = [] if dry_run else storage.recent_score_history(limit=6)
+        site_url = str((config.get("publish") or {}).get("site_url") or "")
+        subject, html_body, text_body = build_framework_email(
+            report, score_history=history, site_url=site_url
+        )
 
     emails_sent = 0
+    published: bool | None = False
     if dry_run:
         LOGGER.info("[DRY-RUN REPORT] %s\n%s", subject, text_body)
     else:
@@ -257,35 +328,55 @@ def run_framework_report(
                 json.dumps(summary_payload, ensure_ascii=False, indent=2), encoding="utf-8"
             )
 
-        if send_mail:
-            if report_key is not None:
-                with storage.write_transaction():
-                    if not storage.is_report_sent(report_key):
-                        send_email(mail_cfg, subject, html_body, text_body)
-                        storage.mark_report_sent(
-                            report_key=report_key,
-                            trigger_label=trigger_label,
-                            bottom_score=report.bottom_card.total_score,
-                            top_score=report.top_card.total_score,
-                            regime=report.position_plan.regime_name,
-                            news_items=used_news,
-                        )
-                        emails_sent = 1
-            else:
-                send_email(mail_cfg, subject, html_body, text_body)
-                if used_news:
+        if site_out_dir is not None:
+            cfg = config.get("publish") or {}
+            history = storage.recent_score_history(limit=int(cfg.get("history_points", HISTORY_POINTS_ON_SITE)))
+            payload = build_site_payload(report, score_history=history)
+            write_site_files(
+                site_out_dir,
+                payload,
+                template_dir=SITE_TEMPLATE_DIR,
+                keep_archive_days=int(cfg.get("keep_archive_days", 120)),
+            )
+
+        try:
+            if send_mail:
+                if mail_cfg is None:
+                    raise ValueError("发送报告邮件需要 SMTP 配置")
+                if report_key is not None:
                     with storage.write_transaction():
-                        storage.mark_report_sent(
-                            report_key=f"manual-{now.strftime('%Y%m%d-%H%M%S')}",
-                            trigger_label=trigger_label,
-                            bottom_score=report.bottom_card.total_score,
-                            top_score=report.top_card.total_score,
-                            regime=report.position_plan.regime_name,
-                            news_items=used_news,
-                        )
-                emails_sent = 1
-            if emails_sent:
-                LOGGER.info("已发送低β框架打分邮件: %s", subject)
+                        if not storage.is_report_sent(report_key):
+                            send_email(mail_cfg, subject, html_body, text_body)
+                            storage.mark_report_sent(
+                                report_key=report_key,
+                                trigger_label=trigger_label,
+                                bottom_score=report.bottom_card.total_score,
+                                top_score=report.top_card.total_score,
+                                regime=report.position_plan.regime_name,
+                                news_items=used_news,
+                            )
+                            emails_sent = 1
+                else:
+                    send_email(mail_cfg, subject, html_body, text_body)
+                    if used_news:
+                        with storage.write_transaction():
+                            storage.mark_report_sent(
+                                report_key=f"manual-{now.strftime('%Y%m%d-%H%M%S')}",
+                                trigger_label=trigger_label,
+                                bottom_score=report.bottom_card.total_score,
+                                top_score=report.top_card.total_score,
+                                regime=report.position_plan.regime_name,
+                                news_items=used_news,
+                            )
+                    emails_sent = 1
+                if emails_sent:
+                    LOGGER.info("已发送低β框架打分邮件: %s", subject)
+        finally:
+            # 页面发布独立于邮件：邮件发送失败时页面仍然更新，发布失败也不影响邮件/守护进程
+            if publish:
+                published = _publish_site(
+                    config, report, storage, trigger_label=trigger_label, archive=publish_archive
+                )
         storage.prune_old(retain_days=365)
 
     return {
@@ -297,6 +388,8 @@ def run_framework_report(
         "etf_count": len(report.etf_flows),
         "warnings": len(report.warnings),
         "emails_sent": emails_sent,
+        "published": bool(published),
+        "publish_failed": published is None,
     }
 
 
@@ -307,6 +400,7 @@ def run_daemon_tick(
     *,
     latest_json_path: Path | None = None,
     collect_news_now: bool = False,
+    no_publish: bool = False,
 ) -> dict:
     """守护进程单轮检查：命中周一/周四/周日定时窗口则打分发信，否则按需静默入库。"""
     now = datetime.now(LOCAL_TZ)
@@ -322,6 +416,8 @@ def run_daemon_tick(
             trigger_label=label,
             report_key=report_key,
             latest_json_path=latest_json_path,
+            publish=_publish_enabled(config) and not no_publish,
+            publish_archive=True,
         )
 
     if should_run_daily_archive(now, config, storage):
@@ -334,6 +430,10 @@ def run_daemon_tick(
             send_mail=False,
             trigger_label="工作日盘后静默归档",
             latest_json_path=latest_json_path,
+            publish=_publish_enabled(config)
+            and not no_publish
+            and bool((config.get("publish") or {}).get("on_archive", True)),
+            publish_archive=False,
         )
 
     if collect_news_now:
@@ -361,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="低β时代中国权益投资框架 V2.1 量化打分与每周一/四/日定时邮件服务"
     )
-    parser.add_argument("--config", default=str(root / "config.json"))
+    parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
     parser.add_argument("--env", default=str(root / ".env"))
     parser.add_argument("--db", default=str(root / "data" / "state.db"))
     parser.add_argument("--once", action="store_true", help="仅执行一轮打分/巡检后退出")
@@ -378,8 +478,18 @@ def main(argv: list[str] | None = None) -> int:
         help="仅执行一次全量采集、打分并写入本地 SQLite/JSON 归档，不发邮件",
     )
     parser.add_argument(
+        "--publish",
+        action="store_true",
+        help="立即采集打分并把页面推送到 GitHub Pages 仓库（不发邮件；与 --send-report 同用则邮件+页面都更新）",
+    )
+    parser.add_argument(
+        "--no-publish",
+        action="store_true",
+        help="本次运行不发布页面（覆盖 config.json 的 publish.enabled，对守护进程同样有效）",
+    )
+    parser.add_argument(
         "--label",
-        default="手动即时汇总打分",
+        default=None,
         help="邮件标题中的触发标签（如：首次部署汇总打分）",
     )
     preview_or_test = parser.add_mutually_exclusive_group()
@@ -389,16 +499,60 @@ def main(argv: list[str] | None = None) -> int:
         help="只实时抓取、打分并打印纯文本预览与源头清单，不发邮件不写库",
     )
     preview_or_test.add_argument(
+        "--preview-site",
+        nargs="?",
+        const=str(root / "preview_site"),
+        metavar="DIR",
+        help="实时采集后把页面与数据写到本地目录（默认 ./preview_site），不发邮件、不写库、不碰 git",
+    )
+    preview_or_test.add_argument(
+        "--nightly-update",
+        nargs="?",
+        const=str(root / "nightly_site"),
+        metavar="DIR",
+        help="采集、打分、归档并更新本地看板，默认写入 nightly_site，按配置同步 Pages",
+    )
+    preview_or_test.add_argument(
         "--test-email",
         action="store_true",
         help="发送一封测试邮件检查 QQ 邮箱授权码配置",
     )
     args = parser.parse_args(argv)
+    if args.nightly_update and (args.send_report or args.collect_only or args.once or args.publish):
+        parser.error("--nightly-update 是独立任务，可搭配 --no-publish 或 --label")
 
     setup_logging(None if args.dry_run else root / "logs" / "monitor.log")
     config = load_config(Path(args.config))
-    mail_cfg = load_mail_config(Path(args.env))
     latest_json_path = root / "data" / "latest_report.json"
+    label = args.label or "手动即时汇总打分"
+
+    if args.nightly_update:
+        load_env_file(Path(args.env))
+        storage = MonitorStorage(Path(args.db))
+        try:
+            out_dir = Path(args.nightly_update)
+            stats = run_framework_report(
+                config=config,
+                mail_cfg=None,
+                storage=storage,
+                send_mail=False,
+                trigger_label=args.label or "每日晚间更新",
+                latest_json_path=latest_json_path,
+                site_out_dir=out_dir,
+                publish=_publish_enabled(config) and not args.no_publish,
+            )
+        except NightlyUpdateError as exc:
+            LOGGER.error("每日晚间更新失败: %s", exc)
+            return 1
+        finally:
+            storage.close()
+        if stats["publish_failed"]:
+            LOGGER.error("本地看板已更新，GitHub Pages 发布失败: %s", out_dir)
+            return 1
+        LOGGER.info("每日晚间更新完成: %s %s", out_dir, stats)
+        return 0
+
+    mail_cfg = load_mail_config(Path(args.env))
 
     if args.test_email:
         now_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -412,6 +566,14 @@ def main(argv: list[str] | None = None) -> int:
         text_body = f"低β中国权益框架打分服务测试成功 ({now_str})，定时：每 {days_str} {config['schedule_time']}"
         send_email(mail_cfg, subject, html_body, text_body)
         LOGGER.info("测试邮件已成功发送至 %s", mail_cfg.mail_to)
+        return 0
+
+    if args.preview_site:
+        info = run_site_preview(config, Path(args.preview_site), trigger_label=label)
+        LOGGER.info(
+            "页面预览已生成: %s（%d 个指标）。本地查看: cd %s && python3 -m http.server 8000",
+            info["out_dir"], info["metrics"], info["out_dir"],
+        )
         return 0
 
     storage = MonitorStorage(Path(":memory:") if args.dry_run else Path(args.db))
@@ -433,23 +595,30 @@ def main(argv: list[str] | None = None) -> int:
                 storage=storage,
                 dry_run=True,
                 send_mail=False,
-                trigger_label=args.label,
+                trigger_label=label,
             )
             LOGGER.info("干跑验证完成: %s", stats)
             return 0
 
-        if args.send_report or args.collect_only:
+        if args.send_report or args.collect_only or args.publish:
+            want_publish = (
+                not args.no_publish
+                and (args.publish or (args.send_report and _publish_enabled(config)))
+            )
+            if args.publish and not _publish_enabled(config):
+                LOGGER.warning("config.json 中 publish.enabled 为 false，--publish 仍将按 publish 配置尝试发布")
             stats = run_framework_report(
                 config=config,
                 mail_cfg=mail_cfg,
                 storage=storage,
                 dry_run=False,
                 send_mail=bool(args.send_report),
-                trigger_label=args.label,
+                trigger_label=label,
                 latest_json_path=latest_json_path,
+                publish=want_publish,
             )
             LOGGER.info("即时汇总打分完成: %s", stats)
-            return 0
+            return int(want_publish and stats["publish_failed"])
 
         if args.once:
             stats = run_daemon_tick(
@@ -458,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
                 storage=storage,
                 latest_json_path=latest_json_path,
                 collect_news_now=True,
+                no_publish=args.no_publish,
             )
             LOGGER.info("单轮巡检完成: %s", stats)
             return 0
@@ -484,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
                     storage=storage,
                     latest_json_path=latest_json_path,
                     collect_news_now=need_news,
+                    no_publish=args.no_publish,
                 )
                 if need_news:
                     last_news_ts = now_mono

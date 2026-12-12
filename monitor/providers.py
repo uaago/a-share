@@ -1209,7 +1209,7 @@ def collect_national_team_etf_metrics(
     storage,
     warnings: list[str],
 ) -> list[EtfFlowItem]:
-    """维度③ / 逃顶②：核心 6 只国家队宽基 ETF 官方份额净申赎（腾讯日K线定价 + 上交所/深交所官方份额）。"""
+    """维度③ / 逃顶②：核心 6 只样本宽基 ETF 官方份额净申赎（腾讯日K线定价 + 上交所/深交所官方份额）。"""
     fetched = _now_str()
     sse_codes = {e["code"] for e in CORE_NATIONAL_TEAM_ETFS if e["exchange"] == "SSE"}
     etf_items: list[EtfFlowItem] = []
@@ -1391,9 +1391,9 @@ def collect_national_team_etf_metrics(
     dt6_str = sse_hist_maps["6w"][0] if "6w" in sse_hist_maps else "-"
 
     for mid, mname, ok, val, win_desc in (
-        ("nt_flow_2w_yi", "国家队核心宽基ETF 近2周估算净申赎", has_2w, round(total_2w_yi, 1), f"{dt2_str} → {sse_latest_date}"),
-        ("nt_flow_4w_yi", "国家队核心宽基ETF 近4周估算净申赎", has_4w, round(total_4w_yi, 1), f"{dt4_str} → {sse_latest_date}"),
-        ("nt_flow_6w_yi", "国家队核心宽基ETF 近6周估算净申赎", has_6w, round(total_6w_yi, 1), f"{dt6_str} → {sse_latest_date}"),
+        ("nt_flow_2w_yi", "样本宽基ETF 近2周估算净申赎", has_2w, round(total_2w_yi, 1), f"{dt2_str} → {sse_latest_date}"),
+        ("nt_flow_4w_yi", "样本宽基ETF 近4周估算净申赎", has_4w, round(total_4w_yi, 1), f"{dt4_str} → {sse_latest_date}"),
+        ("nt_flow_6w_yi", "样本宽基ETF 近6周估算净申赎", has_6w, round(total_6w_yi, 1), f"{dt6_str} → {sse_latest_date}"),
     ):
         if ok:
             metrics[mid] = MetricPoint(

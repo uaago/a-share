@@ -7,6 +7,20 @@
   "poll_interval_seconds": 300,
   "news_interval_seconds": 3600,
   "max_news_age_hours": 96,
+  "publish": {
+    "enabled": false,
+    "repo_dir": "~/a_stock_monitor_site",
+    "branch": "main",
+    "site_subdir": "",
+    "push": true,
+    "on_archive": true,
+    "keep_archive_days": 120,
+    "history_points": 240,
+    "token_env": "GITHUB_TOKEN",
+    "commit_name": "monitor-bot",
+    "commit_email": "monitor-bot@users.noreply.github.com",
+    "site_url": "https://uaago.github.io/a-share/"
+  },
   "indices": [
     {"secid": "1.000300", "tx": "sh000300", "name": "沪深300", "group": "A股核心宽基", "verify_url": "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000300"},
     {"secid": "1.000985", "tx": "sh000985", "name": "中证全指", "group": "A股核心宽基", "verify_url": "https://www.csindex.com.cn/#/indices/family/detail?indexCode=000985"},

@@ -1,0 +1,62 @@
+name: A 股看板每日更新
+
+on:
+  schedule:
+    - cron: '30 12 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - site/data/latest.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a-share-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Restore score and ETF history
+        uses: actions/cache@v5
+        with:
+          path: |
+            data/state.db
+            nightly_site/data/archive
+          key: monitor-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: monitor-v1-
+      - name: Publish a locally collected snapshot
+        if: github.event_name == 'push'
+        run: python -m monitor.pages --snapshot
+      - name: Refresh from public data sources
+        if: github.event_name != 'push'
+        run: python -m monitor.pages
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: nightly_site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy dashboard
+        id: deployment
+        uses: actions/deploy-pages@v4
