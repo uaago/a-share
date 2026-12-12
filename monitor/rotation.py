@@ -6,12 +6,12 @@ import math
 import re
 import statistics
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import datetime
 from itertools import combinations
 
 from .http_client import http_get_text
 from .models import LOCAL_TZ
-from .providers import _fetch_csindex_indicator_xls, _fetch_danjuan_pe_history
+from .valuation import collect_valuations
 
 
 FUNDS = {
@@ -66,35 +66,9 @@ def paired(left, right):
     return {"value": round(value, 3), "count": len(intervals), "end": intervals[-1][1]}
 
 
-def pe_position(history):
-    valid = {date.fromisoformat(day): value for day, value in history
-             if value > 0 and math.isfinite(value)}
-    if len(valid) < 100 or (max(valid) - min(valid)).days < 900:
-        raise ValueError("市盈率历史不足")
-    latest = valid[max(valid)]
-    return {
-        "valuation_date": max(valid).isoformat(), "pe": latest, "samples": len(valid),
-        "rank": round(100 * sum(value <= latest for value in valid.values()) / len(valid), 3),
-    }
-
-
-def valuation(key):
-    if key in ("star", "tech"):
-        history, url = _fetch_danjuan_pe_history({"star": "SH000688", "tech": "HKHSTECH"}[key])
-        return {**pe_position(history), "source": url}
-    if key in ("low", "core"):
-        code = {"low": "930955", "core": "000510"}[key]
-        data, url = _fetch_csindex_indicator_xls(code)
-        if data["code"].zfill(6) != code or not 0 < (data["pe2"] or 0) < 1000:
-            raise ValueError("中证指数估值异常")
-        dividend = data["dp2"]
-        return {"valuation_date": date.fromisoformat(data["date"]).isoformat(),
-                "pe": data["pe2"], "dy": dividend if 0 < (dividend or 0) < 50 else None,
-                "source": url}
-    return {}
-
-
 def collect_rotation():
+    valuations = collect_valuations(datetime.now(LOCAL_TZ).date())
+
     def fetch(key):
         code = FUNDS[key]
         facts = {"code": code, "nav_source": f"https://fund.eastmoney.com/{code}.html"}
@@ -105,10 +79,7 @@ def collect_rotation():
             facts.update(summarize_returns(returns))
         except Exception as error:
             logging.warning("%s 净值不可用 (%s)", key, type(error).__name__)
-        try:
-            facts.update(valuation(key))
-        except Exception as error:
-            logging.warning("%s 估值不可用 (%s)", key, type(error).__name__)
+        facts.update(valuations.get(key, {}))
         return facts, returns
 
     with ThreadPoolExecutor(max_workers=3) as executor:

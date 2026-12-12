@@ -8,7 +8,7 @@ function rotationDesk(view){
   let rate;
   const marketDay=view.data.indices.find(row=>row.code==="000300")?.as_of;
   let outdated;
-  const macro={caution:view.alerts.length>0 || view.checks?.defensive===true};
+  let macro;
   const money=cents=>(cents/100).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:2})+" 元";
   const root=h("div",{class:"wrap desk"});
   const top=h("div",{id:"overview"}),styles=h("section",{id:"styles"}),position=h("section",{id:"position"});
@@ -17,43 +17,67 @@ function rotationDesk(view){
   const error=h("p",{class:"miss",role:"alert"});
   let book=null;
 
+  const fmtRank=value=>isNum(value)?fx(value,1):"—";
+  const flowText=value=>isNum(value)?sg(value,1," 亿"):"待核";
+  const groupsText=rows=>rows.map(row=>names[row.key]).join("、");
   function showHeading(rows,summary){
-    const research=rows.filter(row=>row.side==="add").map(row=>names[row.key]);
-    const trim=rows.filter(row=>row.side==="trim").map(row=>names[row.key]);
+    const cheap=rows.filter(row=>row.zone==="低估区");
+    const rich=rows.filter(row=>row.zone==="高估区");
+    const additions=rows.filter(row=>row.side==="add");
+    const trims=rows.filter(row=>row.side==="trim");
     const action=summary?plan(summary,rows,macro):null;
-    const message=outdated?"市场数据待更新，下面只回看历史读数。":
-      [research.length?research.join("、")+"符合低估和回落条件，列入观察。":"暂无同时满足低估和回落条件的品种。",
-      trim.length?trim.join("、")+"偏贵且涨得快，核对是否超配。":"暂无同时偏贵和涨得过快的品种。"].join("");
-    const heroTitle=action?.title||(outdated?"等市场数据更新":research.length?"先看"+research[0]+"，不急着加":trim.length?"检查超配，分步处理":"先持有，等好价格");
-    const gauge=rows.slice(0,2).map(row=>{
-      const valid=isNum(row.rank)&&fresh(row.valuation_date,today);
-      return h("div",{class:"gauge"},h("div",{class:"between"},h("b",null,names[row.key]),
-        h("strong",null,valid?`第 ${fx(row.rank,1)} 分位`:"待更新")),
-        h("div",{class:"ruler"},valid&&h("i",{style:`left:${row.rank}%`})));
-    });
-    const why=macro.blocked?"暂停试算":macro.caution?"暂缓新增权益":"未触发额外警戒";
-    const risk=riskTriggers(view);
-    const warning=outdated?"请核对行情日期。":view.missing.length?
-      view.missing.join("、")+"待核实。单项估值仍可观察，暂不计算调整金额。":
-      risk.length?risk.slice(0,2).join("。")+"。":macro.caution?"原框架提示防御，先核对资金和盈利。":"先查盈利能否兑现、股息能否持续，政策表态不触发买卖。";
+    const title=outdated?"等市场数据更新":action?.title||
+      (macro.blocked?"先观察，等数据补齐":macro.caution?"暂缓新增权益":additions.length?"复核低估与低配":trims.length?"复核高估与超配":"本期先观察");
+    const verdict=outdated?"仅展示历史读数，请查看更新记录。":[
+      cheap.length?groupsText(cheap)+"的估值处于自身历史低位。":"暂无确认低估的风格。",
+      rich.length?groupsText(rich)+"处于历史高位。":"",
+      trims.length?"到期只复核超配部分。":additions.length?"到期后再检查现金和目标。":"目前没有通过全部条件的权益调整项。"].join("");
+    function flow(title,prior,current,label){
+      const ready=isNum(prior)&&isNum(current);
+      const cap=Math.max(Math.abs(prior||0),Math.abs(current||0),1);
+      const text=!ready?"数据待核":prior>=0&&current<0?"由增转减":prior<0&&current>=0?"由减转增":
+        current===0?"走平":current>0?current<prior?"流入放慢":"继续流入":current>prior?"流出放慢":"继续流出";
+      const pair=(time,value)=>h("div",{class:"flow-period"},h("span",null,time),
+        h("div",{class:"flow-track"},isNum(value)&&h("i",{style:`width:${Math.abs(value)*50/cap}%;${value<0?"right":"left"}:50%;background:${value<0?"#f5b984":"#7adbc0"}`})),
+        h("strong",null,flowText(value)));
+      return h("div",{class:"flow-section"},h("div",{class:"between"},h("b",null,title),h("span",null,text)),
+        pair("前"+label,prior),pair("近"+label,current));
+    }
+    const causes=macro.blocked&&macro.missing.length?"缺少 "+macro.missing.join("、")+"。暂停调整试算。":
+      macro.veto.join("、")||(macro.limited?"资金初步企稳或盈利待确认，降低单次试算上限。":"仍须逐项核对价格与持仓。");
     top.replaceChildren(
       h("div",{class:"dateline"},h("span",null,h("strong",null,"A股与港股 · 每日观察"),"　沪深300行情 ",marketDay||"待核对"),
         h("span",null,fmtTime(view.data.generated_at)," 生成 · 每天 20:30 启动更新")),
       h("div",{class:"hero-grid"},h("div",{class:"lead"},
-        h("span",{class:"flag"+(macro.caution||macro.blocked?" caution":"")},summary?
-          summary.due?"已到复盘日":`下次复盘 ${summary.next}`:"公开行情 · 未载入持仓"),
-        h("h1",{class:"verdict"},heroTitle),h("p",{class:"reason"},message),
+        h("span",{class:"flag"+(macro.caution?" caution":"")},summary?
+          summary.due?"已到复盘日":`下次复盘 ${summary.next}`:"公开行情 · 默认每季复盘"),
+        h("h1",{class:"verdict"},title),h("p",{class:"reason"},verdict),
         action&&h("p",{class:"advice"},action.gap!=null&&h("b",null,"现金缺口 ",money(action.gap),"。"),
           action.pick&&h("b",null,`${action.pick.action}仓试算上限 ${money(action.pick.size)}。`),action.note),
         h("div",{class:"tools"},button(book?"更换本地文件":"导入本地持仓",()=>picker.click(),true),
-          h("a",{href:book?"#position":"#styles"},book?"查看我的组合 ↓":"看各类价格 ↓")),error),
-        h("div",{class:"price-board"},h("div",{class:"between"},h("h3",null,"科技跌了，便宜了吗？"),h("small",null,"近三年市盈率")),
-          gauge,h("div",{class:"between ruler-key"},"较低  0–20",h("span",null,"中间"),"80–100  较高"),
-          h("p",null,"越靠左，当前市盈率在它自己的历史中越低。企业盈利变差时，即使价格大跌，估值也可能依然高。"))),
-      h("div",{class:"macro-note"},h("strong",null,why),h("span",null,warning,
-        !outdated&&isNum(view.get("pmi_mfg"))&&" 制造业采购经理指数 "+fx(view.get("pmi_mfg"))+"，"+(view.checks.verified?"景气检查通过，仍需核对企业回款。":"景气改善尚待确认。")),
-        h("a",{href:"#macro-checks"},"宏观依据 ↘")));
+          h("a",{href:book?"#position":"#styles"},book?"查看我的组合 ↓":"看风格估值 ↓")),error),
+        h("div",{class:"price-board"},h("div",{class:"between"},h("h3",null,"资金方向变了吗？"),h("small",null,"人民币 · 各组独立刻度")),
+          flow("融资余额变化",macro.previous,macro.margin,"5日"),
+          flow("宽基 ETF 份额变化估算",macro.priorFlow,macro.flow,"2周"),
+          h("p",null,"融资截至 ",view.metrics.margin_5d_chg_yi?.as_of||"待核","。ETF 取 ",macro.fundCount," 只同日样本，按最新价格估算，不识别买方。"))),
+      h("div",{class:"macro-note"},h("strong",null,"流动性 · ",outdated?"已过期":macro.phase==="过热后转弱"?"交易拥挤，资金转弱":macro.phase),h("span",null,outdated?"请核对数据日期。":causes),
+        h("a",{href:"#liquidity"},"查看判定过程 ↘")),
+      drawer("liquidity","宏观与资金怎样约束轮动",macro.caution?"暂停新增权益":"按条件复核",
+        h("div",{class:"logic"},
+          h("p",null,h("b",null,"资金拐点　"),"比较两段不重叠的融资余额变化，以及同一组 ETF 两段份额变化。两者均停止流出才可能企稳。近 20 日融资变化 ",sg(view.get("margin_20d_chg_pct"),2,"%"),"。"),
+          h("p",null,h("b",null,"资金成本与趋势　"),"隔夜拆借利率 ",pct(macro.shibor),"，M1 与 M2 增速差（",view.metrics.m1_m2_scissors?.as_of||"日期待核","）",sg(macro.money,1," 个百分点"),"。上涨家数占比 ",pct(macro.up),"。沪深300与中证全指",macro.above60?"均站上":"未确认同时站上"," 60 日线。"),
+          h("p",null,h("b",null,"拥挤度　"),"单行业、泛科技近 5 日成交占比 ",pct(macro.top),"、",pct(macro.tech),"，热门指数距年线 ",sg(macro.bias,1,"%"),"。全市场成交额历史分位 ",fmtRank(macro.turn),"。"),
+          h("p",null,h("b",null,"估值与盈利　"),"全指市盈率 ",fx(view.get("csi_all_pe"),2)," 倍，沪深300股息率 ",pct(view.get("hs300_dy")),"，股债利差 ",fx(view.get("hs300_erp"),2)," 个百分点，在近三年排第 ",fmtRank(view.get("hs300_erp_3y_pct"))," 分位。制造业采购经理指数 ",fx(view.get("pmi_mfg")),"。",
+            view.metrics.earnings_positive_rate?.note==="voluntary_small_sample"?"本期业绩预告样本较小，不能据此确认盈利改善。":"",
+            macro.cheap?"大盘低估通过。":"大盘低估未确认。",macro.verified?"盈利改善通过。":"盈利改善尚未确认。"),
+          h("p",null,h("b",null,"外部与港股　"),"美债十年 ",pct(view.get("us10y_yield")),"，美元指数 ",fx(view.get("dxy_index"),2),"。南向资金近 5 日 / 20 日为 ",flowText(macro.south)," / ",flowText(macro.south20),"港元。恒生科技还需两段均无净流出。"),
+          h("p",null,h("b",null,"下次看什么　"),macro.blocked?"先等缺失的行情数据补齐。":
+            [macro.margin<0&&"近 5 日融资不再减少",macro.flow<0&&"宽基份额停止净赎回",macro.top>=16&&"单行业占比降至 16% 以下",
+             macro.tech>=36&&"泛科技占比降至 36% 以下",!macro.cheap&&!macro.verified&&"大盘估值或盈利至少一项通过",
+             !macro.hkOK&&"恒生科技还需确认南向资金"].filter(Boolean).join("、")||"每季度复核一次偏差，届时重新检查风险与估值。"),
+          h("p",null,h("b",null,"本期限制　"),macro.veto.join("、")||"未触发额外限制。",macro.missing.length?"。待核对 "+macro.missing.join("、"):"",h("a",{href:"#macro-checks"},"　查原评分与来源 ↘")))));
   }
+
 
   function spark(row){
     const line=row.line;
@@ -67,42 +91,66 @@ function rotationDesk(view){
       s("circle",{cx:114,cy:points.at(-1)[1],r:2,fill:"currentColor"}));
   }
   function styleList(rows,summary){
-    const assetRows=rows.map(row=>{
-      const group=sectors[row.key];
-      const valid=fresh(row.valuation_date,today);
-      const fact=group==="attack"?`市盈率 ${fx(row.pe,2)} 倍 · 第 ${fx(row.rank)} 分位`:
-        group==="bond"?"利率升高时，债券价格可能下跌":
-        row.pe?`市盈率 ${fx(row.pe,2)} 倍 · 股息率 ${pct(row.dy)}`:"缺少可核验的指数估值";
-      const detail=group==="bond"?"独立于现金储备":group==="attack"?`近三年 · ${row.samples||0} 个样本`:
-        isNum(row.spread)?`${group==="income"?"股息率":"盈利收益率"}比国债高 ${fx(row.spread,2)} 个百分点`:
-        row.key==="sp"?"可在组合编辑中补录":"待核对国债利率";
-      const source=row.key==="sp"?link("指数说明","https://www.spglobal.com/spdji/zh/education/article/talkingpoints-finding-resilience-amid-uncertainty-a-low-volatility-high-dividend-approach-for-the-a-share-market/"):
-        row.source&&link("估值来源",row.source);
-      const mark=row.zone==="低估区"?"ok":row.zone==="高估区"?"wait":"";
-      return h("div",{class:"style-row"},
-        h("div",{class:"fund-name"},h("b",null,names[row.key]),caption(groups[group]," · ",link(row.code||"基金净值",row.nav_source)),
-          summary&&h("div",{class:"held"},money(summary.amounts[row.key]),caption("占组合 ",pct(100*summary.amounts[row.key]/summary.total)))),
-        h("div",{class:"fund-value"},h("span",null,fact),caption(detail),
-          group!=="bond"&&caption(source,row.manual?" · 手填 ":" · ",row.valuation_date||"待补",row.valuation_date&&!valid?" 已过期":"")),
-        h("div",{class:"curve"},spark(row),caption(row.nav_date||"日期待核",!row.navOK&&" · 待更新")),
-        h("div",{class:"fund-change"},h("b",{class:"num"},isNum(row.drawdown)?pct(row.drawdown):"—"),caption("近20期 ",sg(row.gain,2,"%"))),
-        h("div",{class:"fund-call"},h("span",{class:"status "+mark},row.zone),
-          h("p",null,outdated?"历史读数，暂不作判断。":row.why)));
+    function tile(name,rank,value,inverted=false){
+      const level=inverted?100-rank:rank;
+      const color=!isNum(rank)?"":level>=80?" dear":level<=20?" cheap":"";
+      return h("div",{class:"tile-rank"+color},h("small",null,name),h("strong",null,fmtRank(rank)),h("small",null,value));
+    }
+    const cards=rows.filter(row=>row.key!=="bond").map(row=>{
+      const {rank,pb_rank,dy_rank,erp,reference,official,five}=row;
+      const tone=row.zone==="低估区"?"ok":row.zone==="高估区"||row.conflict?"wait":"";
+      const review=book?.reviews?.[row.key];
+      return h("article",{class:"asset-block"},
+        h("div",{class:"asset-grid"},
+          h("div",{class:"fund-name"},h("b",null,names[row.key]),
+            caption(groups[sectors[row.key]]," · ",link(row.code||"基金",row.nav_source)),
+            summary&&h("div",{class:"held"},money(summary.amounts[row.key]),caption("占组合 ",pct(100*summary.amounts[row.key]/summary.total)))),
+          h("div",{class:"rank-group"},
+            tile("市盈率",rank,fx(row.pe,2)+" 倍"),tile("市净率",pb_rank,fx(row.pb,2)+" 倍"),
+            tile("股息率",dy_rank,isNum(row.dy)?pct(row.dy):"待核",true),
+            tile("股债利差",erp?.rank,isNum(erp?.value)?fx(erp.value,2)+" 点":"待核",true),
+            tile("相对估值",row.relativeRank,"跨风格")),
+          h("div",{class:"fund-call"},h("span",{class:"status "+tone},outdated?"过期":row.zone),h("p",null,outdated?"历史读数，暂停判断。":row.why))),
+        h("div",{class:"asset-meta"},caption(row.valuation_date||"估值待补"," · ",row.samples||0," 周 · 距高点 ",pct(row.drawdown)," · 近20期 ",sg(row.gain,2,"%")),
+          h("span",{class:row.conflict?"miss":"muted"},row.conflict?"来源分歧，暂停试算":row.confirmed?"已与外部读数核对":"等待第二来源")),
+        h("details",{class:"asset-details"},h("summary",null,"为什么这样判断？看比值、来源和走势"),
+          h("div",{class:"logic"},
+            h("p",null,h("b",null,"怎么看　"),row.zone==="高估区"&&sectors[row.key]==="income"?
+              "市盈率排第 "+fmtRank(rank)+" 分位，股息率却只排第 "+fmtRank(dy_rank)+" 分位。同样买一元利润，当前付得多，能拿到的分红占价格的比例也偏低。":
+              row.zone==="低估区"?"市盈率与市净率同时处于低位，盈利相对国债的补偿也较高。仍需核对资金与仓位。":
+              row.conflict?"请对照下方的权重、计算窗口和估值日，分歧消除前暂不调整。":row.why),
+            h("p",null,h("b",null,"与谁比　"),"下表看本指数市盈率除以另一指数市盈率，在共同历史中排多高。排名越低，相对过去越便宜。"),
+            h("div",{class:"ratio-list"},traded.filter(peer=>peer!==row.key&&peer!=="bond").map(peer=>{
+              const pair=row.relative?.[peer];
+              return h("div",null,h("b",null,names[peer]),h("span",null,fx(pair?.value,2)," 倍 · 第 ",fmtRank(pair?.rank)," 分位"),
+                caption(pair?`${pair.n} 周 · ${pair.end}`:"暂无共同样本",sectors[peer]===sectors[row.key]?" · 同风格仅供对照":""));
+            })),
+            h("p",null,h("b",null,"数据口径　"),link(row.index_code||"指数资料",row.source)," · Balanced Portfolio，市盈率周样本从 ",row.start||"—"," 开始。市净率和股息率使用该站近三年栏的历史分位。上市较晚的指数以可用历史为限。"),
+            h("p",null,"同源近五年分位（市盈率 / 市净率 / 股息率）为 ",[five?.pe,five?.pb,five?.dy].map(fmtRank).join(" / "),"。缺项不作推断。"),
+            h("p",null,"十年国债 ",pct(row.rate),"，盈利收益率与国债相差 ",fx(erp?.value,2)," 个百分点（",erp?.n||0," 周）。股息率与国债相差 ",fx(row.spread,2)," 个百分点。"),
+            official&&h("p",null,link("中证指数官网",official.url)," 同日市盈率2 为 ",fx(official.pe,2)," 倍，股息率2 为 ",pct(official.dy),"。与滚动口径分开列示。"),
+            reference&&h("p",null,link(reference.label,reference.url)," · ",reference.date," · 独立市盈率分位 ",fmtRank(reference.pe),isNum(reference.pb)?"，市净率分位 "+fmtRank(reference.pb):"","。成分权重和计算方法可能不同。"),
+            review&&h("p",null,"本机对照 · ",review.source," · ",review.day," · ",review.label,row.external?"":"（过期，仅留存）"),
+            row.key==="sp"&&book?.sp&&h("p",null,"手填记录 ",book.sp.day," · 市盈率 ",book.sp.pe," 倍，股息率 ",book.sp.dy,"% 。只用于交叉核对。"),
+            h("div",{class:"nav-row"},spark(row),caption("人民币基金净值 · ",row.nav_date||"待核"," · 近120期，每3期取一点")))));
     });
-    styles.replaceChildren(h("div",{class:"head"},h("h2",null,"哪一类值得等？"),h("a",{href:"#rules"},"查看判断条件 ↘")),
-      h("p",{class:"lede"},"低估时等回落，合理时持有，高估又过热时只看超配的部分。各类用自己的尺度判断。"),
-      h("div",{class:"style-list panel"},h("div",{class:"style-row headings"},
-        ["方向 / 基金","现在的价格","近120期走势","距区间高点","复盘时怎么做"].map(title=>h("span",null,title))),assetRows),
-      caption(book&&"持仓金额取自 "+book.asOf+" 的本机快照，不随行情自动变化。","走势按人民币基金公布的日涨幅连乘，每三期取一点，分图纵轴不同。指数估值与基金净值各按标示日期更新。"),
-      drawer("rules","判断条件与局限","研究假设，可展开核对",
+    const bond=rows.find(row=>row.key==="bond");
+    styles.replaceChildren(h("div",{class:"head"},h("h2",null,"风格估值 · 谁更便宜？"),h("a",{href:"#rules"},"查看判断条件 ↘")),
+      h("p",{class:"lede"},"大数字是近三年历史分位，小数字是当前值。市盈率、市净率和相对估值越低越便宜，股息率、股债利差越高越有吸引力。"),
+      h("div",{class:"panel style-list"},cards,
+        h("div",{class:"nav-row bond-line"},h("div",null,h("b",null,names.bond),caption("防御 · ",link(bond.code||"基金",bond.nav_source))),spark(bond),
+          h("div",null,bond.why,caption(bond.nav_date||"待更新"," · 距高点 ",pct(bond.drawdown)," · 近20期 ",sg(bond.gain,2,"%"))))),
+      caption(book&&"市值取自 "+book.asOf+" 的本机快照。","每晚更新公开数据。股债利差单位为百分点。点击各行下方查看交叉核对。"),
+      drawer("rules","轮动规则与局限","研究假设，尚未完整回测",
         h("div",{class:"logic"},
-          h("p",null,h("b",null,"科创50与恒生科技　"),"各自比较蛋卷基金近三年的市盈率，历史中不高于当前值的比例 ≤20% 算低，≥80% 算高。至少 100 个有效样本且首尾跨 900 天。还要查盈利和现金流，盈利接近零时市盈率容易失真。"),
-          h("p",null,h("b",null,"中证A500　"),"用 100 除以中证市盈率2，再减去十年期国债收益率。差值 ≥5 个百分点算低，≤2.5 算高。当前国债收益率 ",pct(rate),"。差值不能当作未来超额收益。"),
-          h("p",null,h("b",null,"两只红利　"),"市盈率 ≤12 倍且股息率比国债高至少 3 个百分点，才算低估。市盈率 ≥16 倍且差值不超过 2 个百分点，才算高估。红利低波100用中证股息率2和市盈率2，标普红利低波50需核对本指数，不能借用另一只的数据。"),
-          h("p",null,h("b",null,"分批的条件　"),"低估且距近120期高点回落至少 8%，才列入补仓观察。高估且近20期涨幅至少 8%，才复核减仓。涨幅只是情绪热度的近似指标。中间区包括条件不一致的情况。日期超过 5 天、缺项或样本不足时暂停相关判断。"),
-          h("p",null,h("b",null,"低频复盘　"),"到期、持仓在 7 天内、目标和储备已设才试算。以组合的 2 个百分点为偏差门槛，先看超配，再看低配，缺口大者优先。每次只展示一项，最多调整偏差的三分之一。国开债只看权重和净值时效。宏观警戒暂停新增权益，低估也不能突破现金线。"),
-          h("p",null,"这些门槛用于整理研究问题，未经完整历史回测。不包含交易费用、赎回到账时间和税费，也不自动下单。"))));
+          h("p",null,h("b",null,"自身历史　"),"市盈率、股债利差和跨风格比值在近三年取每周最后一个共同有效观察值，至少 90 周、跨 660 天。市盈率 ≤20 分位且市净率 ≤35 分位，盈利收益率比国债高且利差 ≥65 分位，才可能低估。红利还须股息率 ≥70 分位且高于国债。五年市盈率或市净率 ≥80 分位、红利股息率 ≤20 分位时排除低估。"),
+          h("p",null,h("b",null,"高估与减仓　"),"市盈率 ≥80 分位，同时市净率 ≥70 分位或股债利差 ≤25 分位。红利另须股息率 ≤35 分位。只有相对估值 ≥65，且近 20 期涨幅 ≥8%，或全市场成交分位 ≥82 且资金转弱，才复核超配部分。高估本身不触发卖出。"),
+          h("p",null,h("b",null,"跨风格　"),"先对每个同日市盈率比值算历史分位，再按进攻、宽基、红利分组。排除自身所在组，其余两组各占一半。分位 ≤35 且基金距近120期高点回落至少 8% 才进入补仓观察。比值只反映相对自己历史的变化。"),
+          h("p",null,h("b",null,"交叉检查　"),"股债利差按 100 ÷ 滚动市盈率 − 同日中国十年期国债收益率计算，港股也用人民币资产比较基准，未计汇率。不同来源的市盈率或市净率分位相差 30 点及以上，或本机外部结论与高低估判断不一致时，暂停该项。单源只观察。"),
+          h("p",null,h("b",null,"资金约束　"),"融资与宽基份额均停止流出，国内资金不紧且成交不拥挤，才可能企稳。扩张还需两项转正、上涨家数至少 46%、两只宽基站上 60 日线及资金宽松。美债 ≥4.7% 且美元指数 ≥105.5、原模型风险警戒、大盘低估和盈利改善均未确认时，各自都能暂停权益补仓。"),
+          h("p",null,h("b",null,"执行节奏　"),"非复盘日只观察。复盘时市值须在 7 天内、现金与目标已设、组合偏差至少 2 个百分点。先复核超配，再按相对价格选低配，每次最多一项，至多调整偏差三分之一。刚企稳、盈利未确认或融资近20日仍收缩时，权益补仓上限减半。未计费用和到账时间，不自动下单。"))));
   }
+
 
   function portfolio(summary,rows){
     const privacy="只在当前页面计算，刷新后清空。修改后请导出新文件，留在本机。";
@@ -142,7 +190,7 @@ function rotationDesk(view){
       h("h3",null,`每 ${book.months} 个月，先核对三件事`),
       spreadRow("进攻是否重复",`科创50和恒生科技合计 ${percent(buckets.attack)}。连同过渡成长仓，共 ${money(buckets.attack+amounts.growth)}，占 ${percent(buckets.attack+amounts.growth)}。补仓前合并检查，尚未计入宽基和投顾内可能重复的成分。`),
       spreadRow("红利如何靠近 1∶1",redSummary+(split?`保持总额不变，两边各调整约 ${money(Math.round(split/2))}。仅用新钱，较少的${names[smaller]}还差 ${money(split)}。`:"")+
-        (split&&rows.find(row=>row.key===smaller).side!=="add"?"较少一侧未满足低估与回落条件，不急着补齐。":"以上按当前金额估算，不要求一次完成。")),
+        (split&&rows.find(row=>row.key===smaller).side!=="add"?"较少一侧未通过全部补仓条件，不急着补齐。":"以上按当前金额估算，不要求一次完成。")),
       spreadRow("哪些钱还没到账",`过渡持仓 ${money(buckets.legacy)}。投顾${book.retain===null?"保留额待定":book.retain?"计划保留 1,000 元":"计划退出"}，黄金目标为零。其余按实际赎回进度更新。`),
       caption("复盘后在「更新持仓与目标」里修改起算日，再导出文件。"));
     position.append(h("div",{class:"portfolio"},chart,toReview),
@@ -184,6 +232,11 @@ function rotationDesk(view){
     const floor=input(state.floor);
     const goals=Object.entries(state.targets).map(([key,value])=>[key,input(value)]);
     const spDay=input(state.sp?.day,"date"),spPe=input(state.sp?.pe),spDy=input(state.sp?.dy);
+    const refs=traded.slice(0,-1).map(key=>{
+      const entry=state.reviews?.[key];
+      return {key,source:input(entry?.source??"","text"),day:input(entry?.day,"date"),
+        label:select({"":"未填","高估":"高估","中性":"中性","低估":"低估"},entry?.label??"")};
+    });
     const balances=state.positions.map(row=>({...row,amount:input(row.amount),profit:row.key==="us"?input(row.profit):null}));
     const message=h("p",{role:"alert",class:"miss"});
     const dialog=h("dialog",{class:"editor","aria-labelledby":"edit-title"});
@@ -197,14 +250,19 @@ function rotationDesk(view){
       h("h3",null,"持仓市值 · 元"),
       grid(balances.flatMap(row=>[field(row.name,row.amount),row.profit&&field(row.name+" · 持有盈亏",row.profit)])),
       h("h3",null,"标普中国A股大盘红利低波50 · 可选"),
-      caption("仅录入该指数同日的滚动市盈率和过去一年股息率，无法核实请整组留空。"),
+      caption("自动读取历史估值。这里可填另一来源的滚动市盈率和过去一年股息率，只用于核对。"),
       grid(field("估值日期",spDay),field("市盈率（倍）",spPe),field("股息率 %",spDy)),
+      h("details",null,h("summary",null,"机构或平台的估值判断 · 可选"),
+        caption("只填同一指数的独立判断。五天内有效，发生分歧时暂停试算。随组合一起导出，保存在本机。"),
+        refs.map(entry=>grid(field(names[entry.key]+" · 来源",entry.source),field("估值日",entry.day),field("判断",entry.label)))),
       h("div",{class:"apply"},message,h("button",{type:"submit",class:"desk-btn primary"},"在本页应用")));
     const read=control=>control.value===""?null:Number(control.value);
     editor.addEventListener("submit",event=>{
       event.preventDefault();
       try{
         const next=validate({version:1,asOf:asOf.value,review:review.value,months:read(months),floor:read(floor),retain:read(retain),
+          reviews:Object.fromEntries(refs.filter(row=>row.source.value||row.day.value||row.label.value)
+            .map(row=>[row.key,{source:row.source.value,day:row.day.value,label:row.label.value}])),
           targets:Object.fromEntries(goals.map(([key,control])=>[key,read(control)])),
           positions:balances.map(row=>({key:row.key,name:row.name,amount:read(row.amount),profit:row.profit?read(row.profit):null})),
           sp:spDay.value||spPe.value||spDy.value?{day:spDay.value,pe:read(spPe),dy:read(spDy)}:null},today);
@@ -231,9 +289,10 @@ function rotationDesk(view){
     today=dayInChina();
     rate=fresh(treasury?.as_of,today)?view.get("cn10y_yield"):null;
     outdated=view.stale||view.data.demo||!fresh(marketDay,today)||Date.now()-Date.parse(view.data.generated_at)>36*36e5;
-    macro.blocked=view.blocked||outdated;
+    macro=Rotation.market(view,today);
+    if(outdated){macro.blocked=true;macro.caution=true;}
     const summary=book?summarize(book,today):null;
-    const rows=traded.map(key=>observe(key,feed.assets?.[key],rate,today,book?.sp));
+    const rows=traded.map(key=>observe(key,feed.assets?.[key],rate,today,book?.sp,macro,book?.reviews?.[key]));
     showHeading(rows,summary);
     styleList(rows,summary);
     portfolio(summary,rows);

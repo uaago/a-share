@@ -1,8 +1,7 @@
 import json
 import unittest
-from datetime import date, timedelta
 
-from .rotation import paired, parse_nav, pe_position, summarize_returns
+from .rotation import paired, parse_nav, summarize_returns
 
 
 class RotationTests(unittest.TestCase):
@@ -26,10 +25,3 @@ class RotationTests(unittest.TestCase):
         self.assertIsNone(paired(one, dict.fromkeys(one, 0)))
         other[(57, 60)] = other.pop((59, 60))
         self.assertIsNone(paired(one, other))
-
-    def test_percentile_sorts_by_day_and_requires_long_history(self):
-        series = [((date(2021, 1, 1) + timedelta(days=n * 7)).isoformat(), 151 - n)
-                  for n in range(150)]
-        self.assertEqual(pe_position(series[::-1])["rank"], 0.667)
-        with self.assertRaises(ValueError):
-            pe_position(series[:105])

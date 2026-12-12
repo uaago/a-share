@@ -55,6 +55,8 @@ def main():
     validate(payload)
     if not args.snapshot:
         payload["rotation"] = collect_rotation()
+        if not any(asset.get("valuation_date") for asset in payload["rotation"]["assets"].values()):
+            raise ValueError("五个指数估值均不可用，保留上次发布")
         write_site_files(output, payload, template_dir=template)
     print("Dashboard:", payload["generated_at"], "metrics:", len(payload["metrics"]))
     return 0

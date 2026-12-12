@@ -875,10 +875,33 @@ def _fetch_sina_industry_fallback() -> tuple[list[IndustryShareItem], str]:
     return items, url
 
 
+def _sw_five_day_shares(sessions):
+    """Average the 31 industry shares separately for each matching session."""
+    if not sessions or len(sessions) != 5 or sorted(set(sessions)) != sessions:
+        raise ValueError("缺少五个连续市场交易日")
+    url = "https://www.swsresearch.com/institute-sw/api/index_analysis/index_analysis_report/?" + urllib.parse.urlencode({
+        "page": 1, "page_size": 200, "index_type": "一级行业", "start_date": sessions[0],
+        "end_date": sessions[-1], "type": "DAY", "swindexcode": "all",
+    })
+    rows = http_get_json(url, timeout=10, retries=2)["data"]["results"]
+    names = {name for _, name, _ in SHENWAN_31_INDUSTRIES}
+    days = {day: {} for day in sessions}
+    for row in rows:
+        day, name = row["bargaindate"][:10], row["swindexname"]
+        share = safe_float(row["bargainsumrate"])
+        if day not in days or name in days[day] or share is None or not 0 < share < 100:
+            raise ValueError("申万行业日期、占比或重复记录异常")
+        days[day][name] = share
+    if any(set(items) != names or abs(sum(items.values()) - 100) > 0.2 for items in days.values()):
+        raise ValueError("申万行业数据不完整")
+    return {name: statistics.mean(day[name] for day in days.values()) for name in sorted(names)}, url
+
+
 def collect_crowding_and_margin_metrics(
     metrics: dict[str, MetricPoint],
     total_ashare_5d_turnover_yi: float | None,
     warnings: list[str],
+    sessions: list[str] | None = None,
 ) -> tuple[list[IndustryShareItem], dict[str, float]]:
     """维度②：行业成交占比（优先申万31行业，自动回退新浪行业板块）+ 热门主线MA250乖离 + 两融集中度。"""
     fetched = _now_str()
@@ -890,7 +913,12 @@ def collect_crowding_and_margin_metrics(
     ind_source_name = ""
     ind_api_url = ""
     ind_status = "live"
-    latest_ind_date = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    latest_ind_date = sessions[-1] if sessions else datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    try:
+        sw_shares, sw_url = _sw_five_day_shares(sessions)
+    except Exception as exc:
+        LOGGER.info("申万五日占比不可用，尝试同五日东财成交额 (%s)", type(exc).__name__)
+        sw_shares = {}
 
     try:
         secids = [f"90.{bk}" for bk, _, _ in SHENWAN_31_INDUSTRIES]
@@ -918,15 +946,21 @@ def collect_crowding_and_margin_metrics(
         ind_api_url = ulist_url
 
         # 仅在东财可用时补抓前4大+4个TMT行业5日K线
-        denom_5d_rmb = (total_ashare_5d_turnover_yi * 1e8) if total_ashare_5d_turnover_yi else (total_1d_rmb * 5.0)
+        denom_5d_rmb = (total_ashare_5d_turnover_yi or 0) * 1e8
         seen_bks: set[str] = set()
-        for ind in raw_inds[:4] + [x for x in raw_inds if x.is_tmt]:
+        candidates = [] if sw_shares else raw_inds[:4] + [x for x in raw_inds if x.is_tmt]
+        for ind in candidates:
             if ind.bk_code in seen_bks:
                 continue
             seen_bks.add(ind.bk_code)
             try:
-                kl, _ = _fetch_em_kline(f"90.{ind.bk_code}", limit=255)
-                if kl:
+                try:
+                    kl, _ = _fetch_em_kline(f"90.{ind.bk_code}", limit=255)
+                except (OSError, TimeoutError, ValueError, RuntimeError):
+                    time.sleep(0.4)
+                    kl, _ = _fetch_em_kline(f"90.{ind.bk_code}", limit=8)
+                if (len(kl) >= 5 and [row[0] for row in kl[-5:]] == sessions
+                        and all(row[2] > 0 for row in kl[-5:])):
                     latest_ind_date = kl[-1][0]
                     t5 = sum(x[2] for x in kl[-5:])
                     ind.turnover_5d_yi = round(t5 / 1e8, 2)
@@ -939,7 +973,7 @@ def collect_crowding_and_margin_metrics(
                             ind.bias_ma250_pct = round(((closes[-1] / ma250) - 1.0) * 100.0, 2)
                 time.sleep(0.15)
             except Exception:
-                break
+                continue
     except Exception as exc:
         LOGGER.warning("Eastmoney SW31 industry fetch failed, falling back to Sina: %s", exc)
         try:
@@ -957,7 +991,7 @@ def collect_crowding_and_margin_metrics(
         tmt_items = [x for x in raw_inds if x.is_tmt]
         tmt_1d_share = round(sum(x.share_1d_pct for x in tmt_items), 2)
         tmt_5d_vals = [x.share_5d_pct for x in tmt_items if x.share_5d_pct is not None]
-        has_exact_5d = len(with_5d) >= 3 and len(tmt_5d_vals) >= 3
+        has_exact_5d = len(tmt_5d_vals) == sum(is_tmt for _, _, is_tmt in SHENWAN_31_INDUSTRIES)
         top1_5d_val = top1_5d.share_5d_pct if top1_5d.share_5d_pct is not None else top1_1d.share_1d_pct
         tmt_5d_val = round(sum(tmt_5d_vals), 2) if has_exact_5d else tmt_1d_share
 
@@ -975,13 +1009,13 @@ def collect_crowding_and_margin_metrics(
         )
         metrics["sw1_top1_5d_share"] = MetricPoint(
             metric_id="sw1_top1_5d_share", category="crowding",
-            name=f"最大单行业成交占比 ({top1_5d.name}" + ("·5日" if top1_5d.share_5d_pct is not None else "·当日代理") + ")",
+            name=f"已核行业最高成交占比 ({top1_5d.name}" + ("·5日" if top1_5d.share_5d_pct is not None else "·当日代理") + ")",
             value=round(top1_5d_val, 2), unit="%", formatted_value=f"{top1_5d.name} {top1_5d_val:.2f}%",
             status="live" if top1_5d.share_5d_pct is not None else "fallback",
             evidence=SourceEvidence(
                 source_name=ind_source_name, source_url=top1_5d.source_url, api_url=ind_api_url,
                 as_of=latest_ind_date, fetched_at=fetched,
-                formula="有5日数据的样本行业中，取累计成交额占比最高者。没有全市场5日总额时，用当日各行业合计×5估算分母。只有单日数据时不参与评分。",
+                formula="当日成交前四与泛科技行业中，取同五日成交额占中证全指五日总成交额比例最高者。单日代理不参与评分。",
                 raw_excerpt=f"{top1_5d.name}={top1_5d_val:.2f}% | Top3: " + ", ".join(f"{x.name}({x.share_1d_pct:.1f}%)" for x in raw_inds[:3]),
             ),
         )
@@ -994,10 +1028,36 @@ def collect_crowding_and_margin_metrics(
                 source_name=ind_source_name,
                 source_url="https://quote.eastmoney.com/center/boardlist.html#industry_board" if ind_status == "live" else "https://vip.stock.finance.sina.com.cn/mkt/#new_dzxx",
                 api_url=ind_api_url, as_of=latest_ind_date, fetched_at=fetched,
-                formula="电子+计算机+通信+传媒 泛科技板块合计成交占比（>40% 拥挤红灯）",
-                raw_excerpt=", ".join(f"{x.name} {x.share_1d_pct:.1f}%" for x in tmt_items[:5]),
+                formula="电子、计算机、通信、传媒五日成交额合计 / 中证全指同五日成交额。缺项仅展示当日代理。",
+                raw_excerpt=", ".join(f"{x.name} {(x.share_5d_pct if has_exact_5d else x.share_1d_pct):.2f}%" for x in tmt_items),
             ),
         )
+
+    if sw_shares:
+        # Keep daily turnover from the quote provider separate from the five-day series.
+        for item in top_industries:
+            if ind_status == "live" and item.name in sw_shares:
+                item.share_5d_pct = round(sw_shares[item.name], 2)
+        leading = max(sw_shares, key=sw_shares.get)
+        technology = [name for _, name, flag in SHENWAN_31_INDUSTRIES if flag]
+        for key, title, names in (
+            ("sw1_top1_5d_share", f"单行业最高成交占比（{leading}）", [leading]),
+            ("sw1_tmt_5d_share", "泛科技成交占比", technology),
+        ):
+            value = round(sum(sw_shares[name] for name in names), 2)
+            metrics[key] = MetricPoint(
+                metric_id=key, category="crowding", name=title + " · 五日均值", value=value, unit="%",
+                formatted_value=(leading + " " if len(names) == 1 else "") + f"{value:.2f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="申万宏源研究 · 一级行业指数分析",
+                    source_url="https://www.swsresearch.com/institute_sw/allIndex/analysisIndex",
+                    api_url=sw_url, as_of=sessions[-1], fetched_at=fetched,
+                    formula="申万31行业每日成交占比，核对每天合计100%后，对最近五个交易日等权平均。"
+                            + ("取最高行业。" if len(names) == 1 else "合计电子、计算机、通信、传媒。"),
+                    raw_excerpt=f"{sessions[0]} 至 {sessions[-1]} · " + "、".join(
+                        f"{name} {sw_shares[name]:.2f}%" for name in names),
+                ),
+            )
 
     # 2) 热门主线相对 MA250 最大乖离率（优先腾讯日K线，零限流！）
     bias_list: list[tuple[str, float, str, str, str]] = []
@@ -1070,7 +1130,7 @@ def collect_crowding_and_margin_metrics(
                         chg5_yi = round((rzye_rmb - prev5) / 1e8, 2)
                         margin_summary["chg5_yi"] = chg5_yi
                         metrics["margin_5d_chg_yi"] = MetricPoint(
-                            metric_id="margin_5d_chg_yi", category="sentiment", name="两融余额近 5 交易日净变动",
+                            metric_id="margin_5d_chg_yi", category="sentiment", name="融资余额近 5 交易日净变动",
                             value=chg5_yi, unit="亿元", formatted_value=f"{chg5_yi:+.1f} 亿元", status="live",
                             evidence=SourceEvidence(
                                 source_name="沪深交易所两融汇总 (东方财富数据中心)",
@@ -1078,6 +1138,21 @@ def collect_crowding_and_margin_metrics(
                                 as_of=dt_rz, fetched_at=fetched,
                                 formula="最新融资余额 - 5个交易日前融资余额",
                                 raw_excerpt=f"{dt_rz} ({rzye_yi:.1f}亿) vs {_fmt_date_ymd(str(rz_rows[5].get('DIM_DATE') or ''))} ({prev5/1e8:.1f}亿)",
+                            ),
+                        )
+                if len(rz_rows) >= 11:
+                    prev10 = safe_float(rz_rows[10].get("RZYE"))
+                    if prev5 and prev10 and prev5 > 0 and prev10 > 0:
+                        prior = round((prev5 - prev10) / 1e8, 2)
+                        metrics["margin_prior5_yi"] = MetricPoint(
+                            metric_id="margin_prior5_yi", category="crowding", name="前一个5交易日融资余额变化",
+                            value=prior, unit="亿元", formatted_value=f"{prior:+.1f} 亿元", status="live",
+                            evidence=SourceEvidence(
+                                source_name="沪深交易所两融汇总 (东方财富数据中心)",
+                                source_url="https://data.eastmoney.com/rzrq/total.html", api_url=rzrq_url,
+                                as_of=dt_rz, fetched_at=fetched,
+                                formula="5个交易日前融资余额 − 10个交易日前融资余额，与最近5日不重叠",
+                                raw_excerpt=f"{rz_rows[10]['DIM_DATE']} → {rz_rows[5]['DIM_DATE']}",
                             ),
                         )
                 if len(rz_rows) >= 21:
@@ -1433,13 +1508,7 @@ def collect_national_team_etf_metrics(
     return etf_items
 
 
-def collect_sentiment_metrics(
-    metrics: dict[str, MetricPoint],
-    klines_cache: dict[str, list[tuple[str, float, float]]],
-    margin_summary: dict[str, float],
-    warnings: list[str],
-) -> float | None:
-    """维度④ / 逃顶⑤：基于中证全指官方 250 日成交额序列 + 小盘vs红利超额收益 + 两融增速构建透明情绪温度计。"""
+def collect_turnover(metrics, warnings):
     fetched = _now_str()
     total_5d_turnover_yi: float | None = None
     pct_250: float | None = None
@@ -1447,6 +1516,7 @@ def collect_sentiment_metrics(
     latest_dt = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
     turn_api_url = ""
 
+    dates = []
     # 1) 全A（中证全指 000985）近 250 交易日官方成交额序列（CSIndex 单次请求，100%官方零限流！）
     try:
         rows_985, turn_api_url = _fetch_csindex_perf_history("000985", days=420)
@@ -1459,6 +1529,7 @@ def collect_sentiment_metrics(
             latest_dt = turnovers_yi[-1][0]
             vals = [x[1] for x in turnovers_yi]
             t_1d_yi = round(vals[-1], 1)
+            dates = [entry[0] for entry in turnovers_yi[-5:]]
             last5 = vals[-5:]
             total_5d_turnover_yi = sum(last5)
             t_5d_yi = round(total_5d_turnover_yi / len(last5), 1)
@@ -1514,6 +1585,20 @@ def collect_sentiment_metrics(
             )
     except Exception as exc:
         warnings.append(f"全A 250日成交额序列 (CSIndex 000985) 获取失败: {exc}")
+
+    return total_5d_turnover_yi, dates, pct_250, ratio_60, latest_dt, turn_api_url
+
+
+def collect_sentiment_metrics(
+    metrics: dict[str, MetricPoint],
+    klines_cache: dict[str, list[tuple[str, float, float]]],
+    margin_summary: dict[str, float],
+    warnings: list[str],
+    turnover=None,
+) -> float | None:
+    """维度④ / 逃顶⑤：基于中证全指官方 250 日成交额序列 + 小盘vs红利超额收益 + 两融增速构建透明情绪温度计。"""
+    fetched = _now_str()
+    total_5d_turnover_yi, _, pct_250, ratio_60, latest_dt, turn_api_url = turnover or collect_turnover(metrics, warnings)
 
     # 2) 全A 涨跌家数广度（东财可用时顺带抓，失败不阻断情绪计算）
     try:
@@ -2064,18 +2149,10 @@ def collect_all_framework_data(
     # 2) 估值锚与 3Y 滚动 ERP（CSIndex + 中债收益率 + 蛋卷）
     _, danjuan_map, treasury_rows = collect_valuation_metrics(metrics, warnings)
 
-    # 3) 两融与拥挤度（先采全A 5日成交额，复用 CSIndex 000985 官方序列）
-    #    先采两融和情绪前置成交额 -> 再算行业占比 -> 再合成情绪温度计
-    margin_summary: dict[str, float] = {}
-    # 提前采集全A成交额 + 情绪（注意：情绪需要 margin_summary，因此拆成先采两融再采情绪）
-    top_industries, margin_summary = collect_crowding_and_margin_metrics(metrics, None, warnings)
-    total_5d_yi = collect_sentiment_metrics(metrics, klines_cache, margin_summary, warnings)
-
-    # 若拿到了精确的 5 日全A成交额且行业 5 日成交额可用，同步修正（无额外网络请求）
-    if total_5d_yi and total_5d_yi > 0:
-        for ind in top_industries:
-            if ind.turnover_5d_yi is not None and ind.share_5d_pct is None:
-                ind.share_5d_pct = round((ind.turnover_5d_yi / total_5d_yi) * 100.0, 2)
+    # Market and industry totals must cover the same five sessions.
+    turnover = collect_turnover(metrics, warnings)
+    top_industries, margin_summary = collect_crowding_and_margin_metrics(metrics, turnover[0], warnings, turnover[1])
+    collect_sentiment_metrics(metrics, klines_cache, margin_summary, warnings, turnover)
 
     # 4) 国家队 6 大核心宽基 ETF 份额与净申赎
     ref_dates = [r[0] for r in (klines_cache.get("1.000300") or [])]

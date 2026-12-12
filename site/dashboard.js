@@ -33,8 +33,10 @@ const glossary = [
   ["回落 · 距高点","从这段时间的最高水平到现在跌了多少。即使跌了很多，企业盈利也可能同时减少，估值不一定便宜。"],
   ["相关系数 · 同涨同跌","越接近 1，过去涨跌越同步。接近 0 表示线性关系弱，不能保证以后不会一起跌。"],
   ["市盈率 · PE / 估值", "买下每 1 元年盈利要花多少钱。19 倍就是要付约 19 元。盈利会变，不能理解为 19 年一定能回本。"],
+  ["市净率 · PB","市价除以每股净资产。0.9 倍代表每 1 元账面净资产对应 0.9 元价格。若过去通常只需 0.6 元，现在仍可能偏贵。"],
+  ["相对估值 · 风格轮动","用两个指数的市盈率做比值，再与这对指数过去的比值比较。相对分位越高，说明今天相对另一种风格付出的价格越高。"],
   ["股息率 · 分红", "用一年现金分红除以当前价格。3% 表示按过去的分红，每 100 元市值对应约 3 元现金。下次可能不同。"],
-  ["股债利差 · ERP", "本表用沪深300市盈率的倒数减中国10年期国债收益率。差距大时股票相对更便宜，但这个差不是保证多赚的收益。"],
+  ["股债利差 · ERP", "风格栏用各指数的盈利收益率减中国十年期国债收益率，宏观栏用沪深300。市盈率 10 倍、国债 2% 时，利差为 8 个百分点。它不能保证未来多赚 8%。"],
   ["历史位置 · 分位 / 3Y Z / SD", "第 10 分位表示约 10% 的历史读数不高于它。3Y Z 用近三年的标准差（SD）量距离：0 是平均值，+1 是高出一个标准差。"],
   ["行业拥挤 · 筹码出清 / TMT", "很多成交挤在少数行业里，称为拥挤。占比下降说明交易分散一些，不能据此判断谁在买卖。这里的泛科技（TMT）是电子、计算机、通信、传媒。"],
   ["均线 · MA20 / MA60 / MA250 / 乖离", "均线是最近 20、60 或 250 个交易日收盘价的平均。偏离（乖离）−12% 表示当前比均价低 12%，不是这段时间跌了 12%。"],
@@ -328,7 +330,7 @@ function flows(d){
       h("div",null,i.name,i.is_tmt&&h("span",{class:"tag"},"科技")),
       h("div",{class:"trk"},isNum(share)&&h("b",{class:five&&share>18?"hotb":"",style:`width:${Math.min(share/30*100,100)}%`}),five&&h("u",{style:"left:60%"})),
       h("div",{class:"p"},pct(share)),
-      h("small",null,five?"5日估算":"仅当日 · 不按5日评分",` · 当日成交 ${fx(i.turnover_1d_yi,0)} 亿元 · 涨跌 ${sg(i.change_pct,2,"%")}`));
+      h("small",null,five?"5日占比":"仅当日 · 不按5日评分",` · 当日成交 ${fx(i.turnover_1d_yi,0)} 亿元 · 涨跌 ${sg(i.change_pct,2,"%")}`));
   });
   const hk=d.hk_sniper||{};
   const tile=(name,number,caption)=>h("div",{class:"tile"},h("div",{class:"k"},name),h("div",{class:"v"},number),h("div",{class:"t"},caption));
@@ -337,7 +339,7 @@ function flows(d){
     etfTable,
     h("div",{class:"split"},
       h("div",null,h("h3",null,"行业成交占比"),
-        h("p",{class:"muted small"},"按当日成交选取样本，5日占比是估算值，虚线标注18%。单日值不画警戒线。"),
+        h("p",{class:"muted small"},"按当日成交选取样本。五日占比优先采用申万的日均占比，具体来源见指标库。虚线标注 18%，单日值不画警戒线。"),
         inds.length?inds:h("p",{class:"empty"},"暂无行业数据")),
       h("div",null,h("h3",null,"对照港股价格和资金成本"),
         h("p",{class:"muted small"},"同一批公司在两地的价格可以不同。是否便宜，还要考虑利润与汇率。以下为采集原值，日期见指标库。"),
@@ -474,7 +476,7 @@ async function main(){
     if(data.demo||view.stale) chapters.push(h("div",{class:"ribbon",role:"status"},data.demo?"这是演示数据，不反映真实市场。":"本期时间异常或超过36小时没有更新，仅展示历史判断。"));
     chapters.push(rotationDesk(view),evidence(view),
       h("section",{class:"wrap",id:"details"},h("h2",null,"展开查看完整资料"),
-        drawer("macro-checks","宏观风险与机会评分","只作背景参考",scorecards(view)),
+        drawer("macro-checks","宏观风险与机会评分","估值、盈利与风险参与轮动",scorecards(view)),
         drawer("stress","行业下跌试算","独立示例",moneyTest()),
         news(data),indices(data),flows(data),macro(data),trend(data)),
       audit(view),
