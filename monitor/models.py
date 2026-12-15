@@ -153,11 +153,16 @@ class DividendAssetScore:
     suggested_action: str
     capacity_warning: str  # 防“大资金拥挤把6%买成2%”的容量拥挤预警
     metric_ids: list[str] = field(default_factory=list)
+    dpn_yoy: float | None = None  # 成分股扣非归母净利同比 (%)
+    ocf_np_ratio: float | None = None  # 非金融成分净现比 OCF/NP
+    fcf_np_ratio: float | None = None  # 非金融成分自由现金流/净利 FCF/NP
+    ar_rev_gap: float | None = None  # 非金融成分应收−营收剪刀差 (pct)
+    cash_backing_note: str = ""  # 分红现金流兜底核验结论
 
 
 @dataclass
 class OffensiveAssetScore:
-    """进攻资产多维统一评估卡（中证A500 主攻 + 沪深300/中证500/创业板/科创50/恒指/恒科）。"""
+    """进攻资产多维统一评估卡（业绩与现金流质量优先 · 防缺做空市场多头情绪博傻）。"""
 
     code: str
     name: str
@@ -170,17 +175,24 @@ class OffensiveAssetScore:
     roe: float | None
     bias_ma250_pct: float | None
     below_ma20: bool | None
-    valuation_score: float  # 0~3.5 历史估值分位与赔率
-    earnings_score: float  # 0~2.5 企业盈利改善度 + ROE质量
-    macro_liquidity_score: float  # 0~2.5 宏观政策与内外流动性
+    valuation_score: float  # 0~2.5 历史估值分位与安全边际（防情绪定价失真，降权）
+    earnings_score: float  # 0~4.0 真实扣非业绩 + 现金流兑现 + 防白条质量（第一核心权重）
+    macro_liquidity_score: float  # 0~2.0 宏观政策与内外流动性
     crowding_safety_score: float  # 0~1.5 情绪出清/低拥挤安全边际
     total_buy_score: float  # 0~10 熊市左侧布局吸引力总分
-    exit_pressure: float  # 0~10 牛市分批撤退压力（独立防追高、不怕卖飞）
+    exit_pressure: float  # 0~10 牛市分批撤退压力（含无业绩博傻额外惩罚）
     light: str  # green / yellow / red / neutral
     stage_label: str  # 熊市黄金布局 / 左侧试探定投 / 中性守子弹 / 牛市撤退①档 / 牛市清仓②档
     action_plan: str
     rationale: str
     metric_ids: list[str] = field(default_factory=list)
+    dpn_yoy: float | None = None  # 扣非归母净利同比 (%)
+    ocf_np_ratio: float | None = None  # 净现比 OCF/NP
+    fcf_np_ratio: float | None = None  # 自由现金流/净利 FCF/NP
+    ar_rev_gap: float | None = None  # 应收−营收剪刀差 (pct / 白条温度)
+    earnings_basis: str = ""  # 成分股穿透 / 全A非金融基线 / 宏观盈利代理
+    earnings_quality_tag: str = ""  # 真业绩+真现金 / 盈利改善·留意白条 / 现金流偏弱·防博傻
+    anti_bubble_flag: bool = False  # 高估且缺乏真业绩/真现金支撑警示
 
 
 @dataclass

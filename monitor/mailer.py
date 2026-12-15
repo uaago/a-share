@@ -27,6 +27,7 @@ from .models import (
 from .news import NewsItem
 
 CATEGORY_LABELS = {
+    "fundamentals": "★ 上市公司真实财报与现金流质量 (防白条·抗博傻)",
     "dividend_core": "★ 红利压舱石核心股息率 (红利低波100 / 南方标普红利50)",
     "offensive_val": "★ 进攻资产历史估值分位 (中证A500 主攻及全进攻资产)",
     "valuation": "① 全市场校准估值锚与 3Y 滚动 ERP",
@@ -169,7 +170,8 @@ def _render_dividend_core_table(
             f"<td style='padding:8px;border-bottom:1px solid #e2e8f0;line-height:1.45;'>"
             f"<div><b>{html.escape(c.zone_label)}</b></div>"
             f"<div style='color:#334155;font-size:12px;margin-top:2px;'>{html.escape(c.suggested_action)}</div>"
-            f"<div style='color:#64748b;font-size:11px;margin-top:2px;'>辅助估值：{html.escape(val_txt)} | 容量提示：{html.escape(c.capacity_warning)}</div>"
+            + (f"<div style='color:#0f766e;font-size:11px;margin-top:2px;'>现金流核验：{html.escape(c.cash_backing_note)}</div>" if c.cash_backing_note else "")
+            + f"<div style='color:#64748b;font-size:11px;margin-top:2px;'>辅助估值：{html.escape(val_txt)} | 容量提示：{html.escape(c.capacity_warning)}</div>"
             f"</td></tr>"
         )
 
@@ -221,10 +223,12 @@ def _render_offensive_matrix_table(cards: list[OffensiveAssetScore]) -> str:
             f"<b style='font-size:14px;'>{c.total_buy_score:.1f}</b><span style='color:#64748b;font-size:11px;'>/10</span><br/>"
             f"<span style='color:{exit_color};font-size:11px;font-weight:bold;'>撤退压 {c.exit_pressure:.1f}</span></td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e2e8f0;font-size:11.5px;white-space:nowrap;'>"
-            f"估值 {c.valuation_score:.1f}/3.5 · 盈利 {c.earnings_score:.1f}/2.5<br/>"
-            f"流动 {c.macro_liquidity_score:.1f}/2.5 · 安全 {c.crowding_safety_score:.1f}/1.5</td>"
+            f"<b style='color:#0f766e;'>业绩 {c.earnings_score:.1f}/4.0</b> · 估值 {c.valuation_score:.1f}/2.5<br/>"
+            f"流动 {c.macro_liquidity_score:.1f}/2.0 · 安全 {c.crowding_safety_score:.1f}/1.5</td>"
             f"<td style='padding:7px 8px;border-bottom:1px solid #e2e8f0;line-height:1.45;'>"
-            f"<div>{_light_badge(c.light)} <b>{html.escape(c.stage_label)}</b></div>"
+            f"<div>{_light_badge(c.light)} <b>{html.escape(c.stage_label)}</b>"
+            + (f" <span style='color:#64748b;font-size:11px;'>[{html.escape(c.earnings_quality_tag)}]</span>" if c.earnings_quality_tag else "")
+            + "</div>"
             f"<div style='color:#334155;font-size:11.5px;margin-top:2px;'>{html.escape(c.rationale)}{html.escape(erp_txt)}{html.escape(roe_txt)}</div>"
             f"<div style='color:#475569;font-size:11.5px;margin-top:2px;'>指令：{html.escape(c.action_plan)}</div>"
             f"</td></tr>"
@@ -234,8 +238,8 @@ def _render_offensive_matrix_table(cards: list[OffensiveAssetScore]) -> str:
         "<thead><tr style='background:#f1f5f9;text-align:left;'>"
         "<th style='padding:7px 8px;width:17%;'>进攻资产</th>"
         "<th style='padding:7px 8px;width:13%;text-align:center;'>布局分 / 撤退压</th>"
-        "<th style='padding:7px 8px;width:23%;'>四维拆解 (估值/盈利/流动/安全)</th>"
-        "<th style='padding:7px 8px;'>估值与基本面读数 · 无KPI买低/卖高指令</th>"
+        "<th style='padding:7px 8px;width:23%;'>四维拆解 (业绩4.0优先/估/流/安)</th>"
+        "<th style='padding:7px 8px;'>真实业绩现金流 · 估值读数 · 无KPI买低/卖高指令</th>"
         "</tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
@@ -686,7 +690,7 @@ def build_framework_email(
     lines.append("=== 进攻资产多维统一评估矩阵 (中证A500主攻 + 全部进攻资产) ===")
     for oc in report.offensive_cards:
         lines.append(
-            f"- {oc.name}({oc.code}, {oc.asset_tier}): 布局分 {oc.total_buy_score:.1f}/10 [估{oc.valuation_score:.1f}+盈{oc.earnings_score:.1f}+流{oc.macro_liquidity_score:.1f}+安{oc.crowding_safety_score:.1f}] | 撤退压 {oc.exit_pressure:.1f}/10 [{oc.light}] => {oc.stage_label}\n"
+            f"- {oc.name}({oc.code}, {oc.asset_tier}): 布局分 {oc.total_buy_score:.1f}/10 [业{oc.earnings_score:.1f}/4+估{oc.valuation_score:.1f}/2.5+流{oc.macro_liquidity_score:.1f}/2+安{oc.crowding_safety_score:.1f}/1.5] | 撤退压 {oc.exit_pressure:.1f}/10 [{oc.light}] => {oc.stage_label}\n"
             f"  读数: {oc.rationale}\n"
             f"  指令: {oc.action_plan}"
         )

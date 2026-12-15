@@ -342,68 +342,137 @@ def score_bottom_card(metrics: dict[str, MetricPoint]) -> ScorecardResult:
         )
     )
 
-    # ── B6: ⑥ 企业盈利改善与名义景气（2分，纳入名义 GDP 增速） ──────────────
+    # ── B6: ⑥ 真实业绩与现金流质量（2分，正式财报扣非/现金流/防白条优先 + 宏观景气交叉验证） ──
     pmi = _val(metrics, "pmi_mfg")
     retail = _val(metrics, "retail_yoy")
     pred_rate = _val(metrics, "earnings_positive_rate")
     ppi = _val(metrics, "ppi_yoy")
     cpi = _val(metrics, "cpi_yoy")
     nom_gdp = _val(metrics, "gdp_nominal_yoy")
+    corp_dpn = _val(metrics, "corp_dpn_yoy_med")
+    corp_dpn_pos = _val(metrics, "corp_dpn_pos_ratio")
+    corp_ocf_np = _val(metrics, "corp_ocf_np_ratio")
+    corp_fcf_np = _val(metrics, "corp_fcf_np_ratio")
+    corp_ar_gap = _val(metrics, "corp_ar_rev_gap")
+
+    has_corp_filings = any(x is not None for x in (corp_dpn, corp_ocf_np, corp_fcf_np, corp_ar_gap))
     b6_ids = [
+        "corp_dpn_yoy_med", "corp_dpn_pos_ratio", "corp_ocf_np_ratio", "corp_fcf_np_ratio",
+        "corp_ar_yoy_med", "corp_ar_rev_gap", "corp_dso_days", "corp_dpo_days",
         "pmi_mfg", "pmi_non_mfg", "ppi_yoy", "cpi_yoy", "retail_yoy",
         "gdp_real_yoy", "gdp_nominal_yoy", "earnings_positive_rate",
     ]
     b6_missing = [m for m in ("pmi_mfg", "retail_yoy", "earnings_positive_rate") if _val(metrics, m) is None]
 
     sub6 = 0.0
-    if pmi is not None:
-        if pmi >= 50.5:
-            sub6 += 0.55
-        elif pmi >= 49.8:
-            sub6 += 0.30
-    if retail is not None:
-        if retail >= 5.0:
-            sub6 += 0.45
-        elif retail >= 2.5:
-            sub6 += 0.25
-    pred_pt = metrics.get("earnings_positive_rate")
-    pred_small_sample = bool(pred_pt and pred_pt.note == "voluntary_small_sample")
-    if pred_rate is not None:
-        if pred_small_sample:
-            sub6 += 0.30 if pred_rate >= 55.0 else 0.15
-        elif pred_rate >= 60.0:
-            sub6 += 0.55
-        elif pred_rate >= 45.0:
-            sub6 += 0.30
-    if ppi is not None and cpi is not None:
-        if cpi >= 1.0 and 0.0 <= ppi <= 4.0:
-            sub6 += 0.30
-        elif not (ppi >= 5.0 and cpi < 1.0) and not (ppi < -2.0 and cpi <= 0.2):
-            sub6 += 0.15
-    if nom_gdp is not None:
-        if nom_gdp >= 6.5:
-            sub6 += 0.20
-        elif nom_gdp >= 5.2:
-            sub6 += 0.10
+    if has_corp_filings:
+        # 1) 正式财报真盈利 + 真现金 + 防白条（占 1.30 / 2.0 分，杜绝仅看小样本业绩预告失真）
+        if corp_dpn is not None:
+            if corp_dpn >= 10.0:
+                sub6 += 0.45
+            elif corp_dpn >= 5.0:
+                sub6 += 0.30
+            elif corp_dpn >= 0.0:
+                sub6 += 0.15
+        if corp_dpn_pos is not None:
+            if corp_dpn_pos >= 60.0:
+                sub6 += 0.25
+            elif corp_dpn_pos >= 50.0:
+                sub6 += 0.15
+        if corp_ocf_np is not None:
+            if corp_ocf_np >= 1.2 and (corp_fcf_np is None or corp_fcf_np >= 0.50):
+                sub6 += 0.45
+            elif corp_ocf_np >= 1.0 and (corp_fcf_np is None or corp_fcf_np >= 0.30):
+                sub6 += 0.30
+            elif corp_ocf_np >= 0.85:
+                sub6 += 0.15
+        if corp_ar_gap is not None:
+            if corp_ar_gap <= 0.0:
+                sub6 += 0.15
+            elif corp_ar_gap >= 5.0:
+                sub6 -= 0.35
+            elif corp_ar_gap >= 2.5:
+                sub6 -= 0.20
+        # 2) 宏观高频景气（占 0.70 / 2.0 分）
+        if pmi is not None:
+            if pmi >= 50.5:
+                sub6 += 0.25
+            elif pmi >= 49.8:
+                sub6 += 0.15
+        if retail is not None:
+            if retail >= 5.0:
+                sub6 += 0.20
+            elif retail >= 2.5:
+                sub6 += 0.10
+        if ppi is not None and cpi is not None:
+            if cpi >= 1.0 and 0.0 <= ppi <= 4.0:
+                sub6 += 0.15
+            elif not (ppi >= 5.0 and cpi < 1.0) and not (ppi < -2.0 and cpi <= 0.2):
+                sub6 += 0.08
+        if nom_gdp is not None:
+            if nom_gdp >= 6.0:
+                sub6 += 0.10
+            elif nom_gdp >= 5.0:
+                sub6 += 0.05
+    else:
+        if pmi is not None:
+            if pmi >= 50.5:
+                sub6 += 0.55
+            elif pmi >= 49.8:
+                sub6 += 0.30
+        if retail is not None:
+            if retail >= 5.0:
+                sub6 += 0.45
+            elif retail >= 2.5:
+                sub6 += 0.25
+        pred_pt = metrics.get("earnings_positive_rate")
+        pred_small_sample = bool(pred_pt and pred_pt.note == "voluntary_small_sample")
+        if pred_rate is not None:
+            if pred_small_sample:
+                sub6 += 0.30 if pred_rate >= 55.0 else 0.15
+            elif pred_rate >= 60.0:
+                sub6 += 0.55
+            elif pred_rate >= 45.0:
+                sub6 += 0.30
+        if ppi is not None and cpi is not None:
+            if cpi >= 1.0 and 0.0 <= ppi <= 4.0:
+                sub6 += 0.30
+            elif not (ppi >= 5.0 and cpi < 1.0) and not (ppi < -2.0 and cpi <= 0.2):
+                sub6 += 0.15
+        if nom_gdp is not None:
+            if nom_gdp >= 6.5:
+                sub6 += 0.20
+            elif nom_gdp >= 5.2:
+                sub6 += 0.10
 
     b6_score = _round_half(sub6, 0.0, 2.0)
     b6_light = "green" if b6_score >= 1.5 else ("yellow" if b6_score >= 1.0 else "red")
     gdp_seg = f" | 名义GDP {_fmt_metric_inline(metrics, 'gdp_nominal_yoy')}" if nom_gdp is not None else ""
-    b6_summary = (
-        f"制造业PMI {_fmt_metric_inline(metrics, 'pmi_mfg')} | "
-        f"社零 {_fmt_metric_inline(metrics, 'retail_yoy')}{gdp_seg} | "
-        f"PPI {_fmt_metric_inline(metrics, 'ppi_yoy')} / CPI {_fmt_metric_inline(metrics, 'cpi_yoy')} | "
-        f"预喜率 {_fmt_metric_inline(metrics, 'earnings_positive_rate')}"
-    )
+    if has_corp_filings:
+        b6_summary = (
+            f"扣非净利中位 {_fmt_metric_inline(metrics, 'corp_dpn_yoy_med')} "
+            f"(正增 {_fmt_metric_inline(metrics, 'corp_dpn_pos_ratio')}) | "
+            f"净现比 {_fmt_metric_inline(metrics, 'corp_ocf_np_ratio')} / "
+            f"FCF/净利 {_fmt_metric_inline(metrics, 'corp_fcf_np_ratio')} | "
+            f"白条剪刀差 {_fmt_metric_inline(metrics, 'corp_ar_rev_gap')} | "
+            f"PMI {_fmt_metric_inline(metrics, 'pmi_mfg')} | 社零 {_fmt_metric_inline(metrics, 'retail_yoy')}{gdp_seg}"
+        )
+    else:
+        b6_summary = (
+            f"制造业PMI {_fmt_metric_inline(metrics, 'pmi_mfg')} | "
+            f"社零 {_fmt_metric_inline(metrics, 'retail_yoy')}{gdp_seg} | "
+            f"PPI {_fmt_metric_inline(metrics, 'ppi_yoy')} / CPI {_fmt_metric_inline(metrics, 'cpi_yoy')} | "
+            f"预喜率 {_fmt_metric_inline(metrics, 'earnings_positive_rate')}"
+        )
     dims.append(
         DimensionScore(
             code="B6",
-            name="⑥ 企业盈利改善与名义景气",
+            name="⑥ 真实业绩与现金流质量 (防白条)",
             score=b6_score,
             max_score=2.0,
             light=b6_light,
             summary=b6_summary,
-            rule_basis="2分: PMI≥50.5+社零≥5%+温和再通胀+预喜率≥60%+名义GDP走强；0.5-1分: 盈利磨底；0分: 收缩+内需偏弱+上游挤压",
+            rule_basis="2分: 扣非净利中位≥+5%+广度≥60%+净现比≥1.2x且FCF/净利≥0.5x+白条未恶化+PMI扩张；0.5-1分: 盈利微增但FCF偏薄/白条剪刀差扩大；0分: 盈利下滑且应收膨胀",
             metric_ids=b6_ids,
             missing_metrics=b6_missing,
         )
@@ -738,6 +807,7 @@ def score_dividend_assets(
         {
             "code": "930955",
             "etf_code": "515100",
+            "prefix": "div100",
             "name": "红利低波100 (930955 / 515100)",
             "dy_id": "div100_dy",
             "spread_id": "div100_spread_cn10y",
@@ -745,11 +815,15 @@ def score_dividend_assets(
             "pb_id": None,
             "pe_5y_id": "div100_pe_5y_pct",
             "dy_basis": "中证指数官方每日 D/P1 (附 D/P2)",
-            "metric_ids": ["div100_dy", "div100_spread_cn10y", "div100_pe", "div100_pe_5y_pct", "cn10y_yield"],
+            "metric_ids": [
+                "div100_dy", "div100_spread_cn10y", "div100_pe", "div100_pe_5y_pct", "cn10y_yield",
+                "div100_dpn_yoy", "div100_ocf_np", "div100_fcf_np", "div100_ar_gap",
+            ],
         },
         {
             "code": "515450",
             "etf_code": "515450",
+            "prefix": "sp_div50",
             "name": "南方标普红利50 (515450)",
             "dy_id": "sp_div50_dy",
             "spread_id": "sp_div50_spread_cn10y",
@@ -757,7 +831,10 @@ def score_dividend_assets(
             "pb_id": "sp_div50_pb",
             "pe_5y_id": None,
             "dy_basis": "50只全持仓穿透实时加权 TTM 股息率",
-            "metric_ids": ["sp_div50_dy", "sp_div50_spread_cn10y", "sp_div50_pe", "sp_div50_pb", "cn10y_yield"],
+            "metric_ids": [
+                "sp_div50_dy", "sp_div50_spread_cn10y", "sp_div50_pe", "sp_div50_pb", "cn10y_yield",
+                "sp_div50_dpn_yoy", "sp_div50_ocf_np", "sp_div50_fcf_np", "sp_div50_ar_gap",
+            ],
         },
     )
 
@@ -772,6 +849,29 @@ def score_dividend_assets(
         pe_5y_pct = _val(metrics, sp["pe_5y_id"]) if sp["pe_5y_id"] else None
         etf_snap = idx_by_code.get(sp["etf_code"])
         bias250 = etf_snap.bias_ma250_pct if etf_snap else None
+
+        px = sp["prefix"]
+        dpn_yoy = _val(metrics, f"{px}_dpn_yoy")
+        ocf_np = _val(metrics, f"{px}_ocf_np")
+        fcf_np = _val(metrics, f"{px}_fcf_np")
+        ar_gap = _val(metrics, f"{px}_ar_gap")
+        if ocf_np is not None:
+            if ocf_np >= 1.1 and (fcf_np is None or fcf_np >= 0.45) and (ar_gap is None or ar_gap < 5.0):
+                cash_note = f"非金融成分净现比 {ocf_np:.2f}x / FCF/净利 {fcf_np:.2f}x，分红由真现金扎实兜底。" if fcf_np is not None else f"非金融成分净现比 {ocf_np:.2f}x，分红现金流充沛。"
+            elif ocf_np >= 1.0 and (fcf_np is None or fcf_np >= 0.35):
+                tail = "（但需留意成分扣非承压或应收偏快）" if ((dpn_yoy is not None and dpn_yoy < -3.0) or (ar_gap is not None and ar_gap >= 4.0)) else ""
+                cash_note = f"非金融成分净现比 {ocf_np:.2f}x / FCF/净利 {fcf_np:.2f}x，分红底座总体稳健{tail}。" if fcf_np is not None else f"非金融成分净现比 {ocf_np:.2f}x，分红底座稳健{tail}。"
+            elif ocf_np < 0.85 or (fcf_np is not None and fcf_np < 0.20):
+                cash_note = (
+                    f"⚠ 非金融成分现金流偏薄（净现比 {ocf_np:.2f}x"
+                    + (f" / FCF/净利 {fcf_np:.2f}x" if fcf_np is not None else "")
+                    + (f" / 应收剪刀差 {ar_gap:+.1f}pct" if ar_gap is not None else "")
+                    + "），关注周期/基建类成分分红可持续性。"
+                )
+            else:
+                cash_note = f"非金融成分净现比 {ocf_np:.2f}x" + (f" / FCF/净利 {fcf_np:.2f}x" if fcf_np is not None else "") + "，分红质量中性。"
+        else:
+            cash_note = "待季报成分穿透现金流校验。"
 
         if dy is None:
             cards.append(
@@ -792,6 +892,11 @@ def score_dividend_assets(
                     suggested_action="数据源暂缺，暂维持既有底仓，不新增操作。",
                     capacity_warning="待数据恢复后核验股息率。",
                     metric_ids=sp["metric_ids"],
+                    dpn_yoy=dpn_yoy,
+                    ocf_np_ratio=ocf_np,
+                    fcf_np_ratio=fcf_np,
+                    ar_rev_gap=ar_gap,
+                    cash_backing_note=cash_note,
                 )
             )
             continue
@@ -870,6 +975,10 @@ def score_dividend_assets(
             warns.append(f"相对MA250乖离 {bias250:+.1f}% 偏高，切忌追涨")
         if pe_5y_pct is not None and pe_5y_pct >= 80.0:
             warns.append(f"5年PE分位 {pe_5y_pct:.0f}% 偏高（系低利率+分红率抬升所致，仍以股息率≥4.5%为核心防线，但严防急涨透支）")
+        if ocf_np is not None and (ocf_np < 0.85 or (fcf_np is not None and fcf_np < 0.20)):
+            warns.append(f"非金融成分自由现金流偏弱(OCF/NP {ocf_np:.2f}x, FCF/NP {fcf_np:.2f}x)，防白条/低现分红陷阱" if fcf_np is not None else f"非金融成分净现比偏低({ocf_np:.2f}x)")
+        elif ar_gap is not None and ar_gap >= 5.0:
+            warns.append(f"非金融成分应收−营收剪刀差 {ar_gap:+.1f}pct 偏大，注意产业链回款节奏")
         cap_warn = "；".join(warns) if warns else "容量拥挤度温和，个人体量可从容持有/定投。"
 
         cards.append(
@@ -890,6 +999,11 @@ def score_dividend_assets(
                 suggested_action=action,
                 capacity_warning=cap_warn,
                 metric_ids=sp["metric_ids"],
+                dpn_yoy=dpn_yoy,
+                ocf_np_ratio=ocf_np,
+                fcf_np_ratio=fcf_np,
+                ar_rev_gap=ar_gap,
+                cash_backing_note=cash_note,
             )
         )
     return cards
@@ -901,11 +1015,13 @@ def score_offensive_assets(
     bottom_card: ScorecardResult,
     top_card: ScorecardResult,
 ) -> list[OffensiveAssetScore]:
-    """进攻资产多维统一打分矩阵（中证A500 核心主攻 + 沪深300/中证500/创业板/科创50/恒指/恒科）。
+    """进攻资产多维统一打分矩阵（业绩与现金流质量优先 · 抗缺做空市场纯多头情绪失真）。
 
-    每个进攻资产均由 4 大维度合成左侧布局分（满分 10 分）+ 独立牛市撤退压力分（0–10 分）：
-    ① 历史估值分位与赔率 (3.5)  ② 企业盈利改善与ROE质量 (2.5)
-    ③ 宏观政策与内外流动性 (2.5) ④ 情绪出清与低拥挤安全边际 (1.5)
+    因 A 股缺乏美股式做空机制，估值(PE/PB)容易过度反映多头情绪且定价不够充分，故权重明确向真实业绩倾斜：
+    ① 真实业绩与现金流质量 (4.0, #1 核心权重：扣非增速 + 净现比/FCF + 防白条剪刀差 + ROE)
+    ② 历史估值分位与安全边际 (2.5, 降权防单纯“低PE陷阱”或“纯情绪拔估值”)
+    ③ 宏观政策与内外流动性 (2.0)
+    ④ 情绪出清与低拥挤安全边际 (1.5)
     """
     idx_by_code = {x.code: x for x in indices}
     dim_b = {d.code: d.score for d in bottom_card.dimensions}
@@ -926,6 +1042,12 @@ def score_offensive_assets(
     sb20 = _val(metrics, "southbound_20d_yi")
     ah_idx = _val(metrics, "hsahp_index")
 
+    # 全A非金融核心龙头正式财报基线（用于未直接穿透成分股的港股/缺测回退）
+    mkt_dpn = _val(metrics, "corp_dpn_yoy_med")
+    mkt_ocf_np = _val(metrics, "corp_ocf_np_ratio")
+    mkt_fcf_np = _val(metrics, "corp_fcf_np_ratio")
+    mkt_ar_gap = _val(metrics, "corp_ar_rev_gap")
+
     # 沪深300综合长周期估值分位（作为中证A500全发布期历史分位的长周期交叉校准锚）
     hs300_pe_pct = _val(metrics, "hs300_pe_pct")
     hs300_pb_pct = _val(metrics, "hs300_pb_pct")
@@ -941,6 +1063,7 @@ def score_offensive_assets(
             "name": "中证A500",
             "tier": "核心宽基(主攻)",
             "region": "A_CORE",
+            "fund_prefix": "csi_a500",
             "pe_id": "csi_a500_pe_ttm",
             "pe_fallback_id": "csi_a500_pe",
             "pe_pct_id": "csi_a500_pe_hist_pct",
@@ -948,13 +1071,17 @@ def score_offensive_assets(
             "pb_pct_id": None,
             "erp_id": "csi_a500_erp",
             "roe_id": None,
-            "metric_ids": ["csi_a500_pe_ttm", "csi_a500_pe_hist_pct", "csi_a500_erp", "csi_a500_dy", "hs300_pe_pct", "hs300_pb_pct"],
+            "metric_ids": [
+                "csi_a500_dpn_yoy", "csi_a500_ocf_np", "csi_a500_fcf_np", "csi_a500_ar_gap",
+                "csi_a500_pe_ttm", "csi_a500_pe_hist_pct", "csi_a500_erp", "csi_a500_dy", "hs300_pe_pct", "hs300_pb_pct",
+            ],
         },
         {
             "code": "000300",
             "name": "沪深300",
             "tier": "核心宽基",
             "region": "A_CORE",
+            "fund_prefix": "hs300",
             "pe_id": "hs300_pe",
             "pe_fallback_id": None,
             "pe_pct_id": "hs300_pe_pct",
@@ -962,13 +1089,17 @@ def score_offensive_assets(
             "pb_pct_id": "hs300_pb_pct",
             "erp_id": "hs300_erp",
             "roe_id": "hs300_roe",
-            "metric_ids": ["hs300_pe", "hs300_pe_pct", "hs300_pb", "hs300_pb_pct", "hs300_erp", "hs300_roe"],
+            "metric_ids": [
+                "hs300_dpn_yoy", "hs300_ocf_np", "hs300_fcf_np", "hs300_ar_gap",
+                "hs300_pe", "hs300_pe_pct", "hs300_pb", "hs300_pb_pct", "hs300_erp", "hs300_roe",
+            ],
         },
         {
             "code": "000905",
             "name": "中证500",
             "tier": "中盘弹性",
             "region": "A_MID",
+            "fund_prefix": "csi500",
             "pe_id": "csi500_pe",
             "pe_fallback_id": None,
             "pe_pct_id": "csi500_pe_pct",
@@ -976,13 +1107,17 @@ def score_offensive_assets(
             "pb_pct_id": "csi500_pb_pct",
             "erp_id": None,
             "roe_id": "csi500_roe",
-            "metric_ids": ["csi500_pe", "csi500_pe_pct", "csi500_pb", "csi500_pb_pct", "csi500_roe"],
+            "metric_ids": [
+                "csi500_dpn_yoy", "csi500_ocf_np", "csi500_fcf_np", "csi500_ar_gap",
+                "csi500_pe", "csi500_pe_pct", "csi500_pb", "csi500_pb_pct", "csi500_roe",
+            ],
         },
         {
             "code": "399006",
             "name": "创业板指",
             "tier": "成长弹性",
             "region": "A_TECH",
+            "fund_prefix": "chinext",
             "pe_id": "chinext_pe",
             "pe_fallback_id": None,
             "pe_pct_id": "chinext_pe_pct",
@@ -990,13 +1125,17 @@ def score_offensive_assets(
             "pb_pct_id": "chinext_pb_pct",
             "erp_id": None,
             "roe_id": "chinext_roe",
-            "metric_ids": ["chinext_pe", "chinext_pe_pct", "chinext_pb", "chinext_pb_pct", "chinext_roe"],
+            "metric_ids": [
+                "chinext_dpn_yoy", "chinext_ocf_np", "chinext_fcf_np", "chinext_ar_gap",
+                "chinext_pe", "chinext_pe_pct", "chinext_pb", "chinext_pb_pct", "chinext_roe",
+            ],
         },
         {
             "code": "000688",
             "name": "科创50",
             "tier": "硬科技弹性",
             "region": "A_TECH",
+            "fund_prefix": "star50",
             "pe_id": "star50_pe",
             "pe_fallback_id": "star50_csi_pe",
             "pe_pct_id": "star50_pe_pct",
@@ -1004,13 +1143,17 @@ def score_offensive_assets(
             "pb_pct_id": "star50_pb_pct",
             "erp_id": None,
             "roe_id": "star50_roe",
-            "metric_ids": ["star50_pe", "star50_csi_pe", "star50_pe_pct", "star50_pb", "star50_pb_pct", "star50_roe"],
+            "metric_ids": [
+                "star50_dpn_yoy", "star50_ocf_np", "star50_fcf_np", "star50_ar_gap",
+                "star50_pe", "star50_csi_pe", "star50_pe_pct", "star50_pb", "star50_pb_pct", "star50_roe",
+            ],
         },
         {
             "code": "HSI",
             "name": "恒生指数",
             "tier": "港股大盘弹性",
             "region": "HK",
+            "fund_prefix": None,
             "pe_id": "hsi_pe",
             "pe_fallback_id": None,
             "pe_pct_id": "hsi_pe_pct",
@@ -1018,13 +1161,17 @@ def score_offensive_assets(
             "pb_pct_id": "hsi_pb_pct",
             "erp_id": None,
             "roe_id": "hsi_roe",
-            "metric_ids": ["hsi_pe", "hsi_pe_pct", "hsi_pb", "hsi_pb_pct", "hsi_roe", "hsahp_index", "hibor_1m"],
+            "metric_ids": [
+                "corp_dpn_yoy_med", "corp_ocf_np_ratio", "corp_fcf_np_ratio", "corp_ar_rev_gap",
+                "hsi_pe", "hsi_pe_pct", "hsi_pb", "hsi_pb_pct", "hsi_roe", "hsahp_index", "hibor_1m",
+            ],
         },
         {
             "code": "HSTECH",
             "name": "恒生科技",
             "tier": "港股科技弹性",
             "region": "HK",
+            "fund_prefix": None,
             "pe_id": "hstech_pe",
             "pe_fallback_id": None,
             "pe_pct_id": "hstech_pe_pct",
@@ -1032,7 +1179,10 @@ def score_offensive_assets(
             "pb_pct_id": "hstech_pb_pct",
             "erp_id": None,
             "roe_id": "hstech_roe",
-            "metric_ids": ["hstech_pe", "hstech_pe_pct", "hstech_pb", "hstech_pb_pct", "hstech_roe", "southbound_20d_yi", "hibor_1m"],
+            "metric_ids": [
+                "corp_dpn_yoy_med", "corp_ocf_np_ratio", "corp_fcf_np_ratio", "corp_ar_rev_gap",
+                "hstech_pe", "hstech_pe_pct", "hstech_pb", "hstech_pb_pct", "hstech_roe", "southbound_20d_yi", "hibor_1m",
+            ],
         },
     )
 
@@ -1052,7 +1202,144 @@ def score_offensive_assets(
         bias250 = snap.bias_ma250_pct if snap else None
         below_ma20 = snap.below_ma20 if snap else None
 
-        # ── ① 历史估值分位与赔率 (0–3.5 分) ────────────────────────────
+        # 提取真实正式财报穿透指标（优先本指数成分穿透，否则回退全A非金融核心龙头基线）
+        fp = sp["fund_prefix"]
+        idx_dpn = _val(metrics, f"{fp}_dpn_yoy") if fp else None
+        idx_ocf = _val(metrics, f"{fp}_ocf_np") if fp else None
+        idx_fcf = _val(metrics, f"{fp}_fcf_np") if fp else None
+        idx_ar = _val(metrics, f"{fp}_ar_gap") if fp else None
+        if any(v is not None for v in (idx_dpn, idx_ocf, idx_fcf, idx_ar)):
+            dpn_yoy = idx_dpn if idx_dpn is not None else mkt_dpn
+            ocf_np = idx_ocf if idx_ocf is not None else mkt_ocf_np
+            fcf_np = idx_fcf if idx_fcf is not None else mkt_fcf_np
+            ar_gap = idx_ar if idx_ar is not None else mkt_ar_gap
+            earnings_basis = "成分股正式财报穿透"
+        elif any(v is not None for v in (mkt_dpn, mkt_ocf_np, mkt_fcf_np, mkt_ar_gap)):
+            dpn_yoy, ocf_np, fcf_np, ar_gap = mkt_dpn, mkt_ocf_np, mkt_fcf_np, mkt_ar_gap
+            earnings_basis = "全A非金融龙头基线 + 自身ROE"
+        else:
+            dpn_yoy = ocf_np = fcf_np = ar_gap = None
+            earnings_basis = "宏观景气 + ROE代理"
+
+        # ── ① 真实业绩与现金流质量 (0–4.0 分，40% #1 核心权重！) ─────────
+        has_real_filings = any(v is not None for v in (dpn_yoy, ocf_np, fcf_np, ar_gap))
+        if has_real_filings:
+            earn_sc = 0.0
+            # (a) 扣非归母净利同比增速 (0 ~ 1.30)
+            if dpn_yoy is not None:
+                if dpn_yoy >= 15.0:
+                    earn_sc += 1.30
+                elif dpn_yoy >= 8.0:
+                    earn_sc += 1.05
+                elif dpn_yoy >= 3.0:
+                    earn_sc += 0.75
+                elif dpn_yoy >= 0.0:
+                    earn_sc += 0.45
+                elif dpn_yoy >= -5.0:
+                    earn_sc += 0.20
+            else:
+                earn_sc += 0.45
+            # (b) 经营现金流净现比 OCF/NP (0 ~ 0.65)
+            if ocf_np is not None:
+                if ocf_np >= 1.20:
+                    earn_sc += 0.65
+                elif ocf_np >= 1.00:
+                    earn_sc += 0.45
+                elif ocf_np >= 0.80:
+                    earn_sc += 0.25
+                elif ocf_np >= 0.50:
+                    earn_sc += 0.10
+            else:
+                earn_sc += 0.25
+            # (c) 自由现金流/净利 FCF/NP (-0.20 ~ +0.60，检验扣除扩产内卷后是否留真钱)
+            if fcf_np is not None:
+                if fcf_np >= 0.55:
+                    earn_sc += 0.60
+                elif fcf_np >= 0.35:
+                    earn_sc += 0.42
+                elif fcf_np >= 0.15:
+                    earn_sc += 0.22
+                elif fcf_np >= 0.0:
+                    earn_sc += 0.08
+                else:
+                    earn_sc -= 0.20
+            else:
+                earn_sc += 0.20
+            # (d) 白条健康度：应收−营收剪刀差 (-0.65 ~ +0.45，严罚靠赊账撑账面利润)
+            if ar_gap is not None:
+                if ar_gap <= 0.0:
+                    earn_sc += 0.45
+                elif ar_gap <= 2.0:
+                    earn_sc += 0.25
+                elif ar_gap <= 3.5:
+                    earn_sc += 0.0
+                elif ar_gap <= 5.0:
+                    earn_sc -= 0.30
+                else:
+                    earn_sc -= 0.65
+            # (e) ROE 盈利质量 + 宏观景气 (0 ~ 1.00)
+            if roe is not None:
+                if roe >= 13.0:
+                    earn_sc += 0.50
+                elif roe >= 10.0:
+                    earn_sc += 0.38
+                elif roe >= 8.0:
+                    earn_sc += 0.25
+                elif roe >= 5.0:
+                    earn_sc += 0.12
+            else:
+                earn_sc += 0.32
+            earn_sc += (b6_sc / 2.0) * 0.35
+            if nom_gdp is not None:
+                if nom_gdp >= 6.0:
+                    earn_sc += 0.15
+                elif nom_gdp >= 5.0:
+                    earn_sc += 0.08
+                elif nom_gdp < 4.8:
+                    earn_sc -= 0.08
+        else:
+            # 未传入季报明细时的平滑兼容口径（保持 0–4.0 满分比例）
+            earn_sc = (b6_sc / 2.0) * 2.50
+            if nom_gdp is not None:
+                if nom_gdp >= 6.5:
+                    earn_sc += 0.45
+                elif nom_gdp >= 5.2:
+                    earn_sc += 0.25
+                elif nom_gdp < 4.8:
+                    earn_sc -= 0.20
+            if roe is not None:
+                if roe >= 13.0:
+                    earn_sc += 1.05
+                elif roe >= 10.0:
+                    earn_sc += 0.70
+                elif roe >= 8.0:
+                    earn_sc += 0.45
+                else:
+                    earn_sc += 0.15
+            else:
+                earn_sc += 0.55
+        earn_sc = round(max(0.0, min(4.0, earn_sc)), 2)
+
+        # 生成一目了然的业绩与现金流质量标签
+        severe_ar = ar_gap is not None and ar_gap >= 5.0
+        weak_cash = (ocf_np is not None and ocf_np < 0.70) or (fcf_np is not None and fcf_np < 0.0)
+        if has_real_filings:
+            if earn_sc >= 2.8 and not severe_ar and not weak_cash:
+                quality_tag = "真业绩 + 真现金"
+            elif severe_ar and weak_cash:
+                quality_tag = "⚠白条恶化 + 现金流烧钱"
+            elif severe_ar:
+                quality_tag = "⚠警惕白条膨胀(应收快于营收)"
+            elif weak_cash:
+                quality_tag = "⚠现金流兑现偏弱(防纸面利润)"
+            elif dpn_yoy is not None and dpn_yoy < 0.0:
+                quality_tag = "盈利同比承压 · 待基本面拐点"
+            else:
+                quality_tag = "盈利温和 · 关注FCF与回款"
+        else:
+            quality_tag = "宏观盈利验证" if earn_sc >= 2.4 else "盈利待财报验证"
+
+        # ── ② 历史估值分位与安全边际 (0–2.5 分，25% — 降权防缺做空市场情绪定价失真) ──
         diverge_flag = False
         if pe_pct is not None and pb_pct is not None:
             if pb_pct - pe_pct >= 35.0:
@@ -1072,106 +1359,82 @@ def score_offensive_assets(
             eff_pct = None
 
         if eff_pct is None:
-            val_sc = 1.0
+            val_sc = 0.75
         elif eff_pct <= 15.0:
-            val_sc = 2.7
+            val_sc = 1.95
         elif eff_pct <= 30.0:
-            val_sc = 2.2
+            val_sc = 1.60
         elif eff_pct <= 45.0:
-            val_sc = 1.7
+            val_sc = 1.25
         elif eff_pct <= 60.0:
-            val_sc = 1.1
+            val_sc = 0.80
         elif eff_pct <= 75.0:
-            val_sc = 0.6
+            val_sc = 0.45
         else:
-            val_sc = 0.1
+            val_sc = 0.05
 
         if erp is not None and sp["region"] in ("A_CORE", "HK"):
             if erp >= 6.5:
-                val_sc += 0.45
+                val_sc += 0.35
             elif erp >= 5.5:
-                val_sc += 0.25
+                val_sc += 0.20
             elif erp < 4.0:
-                val_sc -= 0.25
+                val_sc -= 0.20
         elif erp is not None and sp["region"] in ("A_MID", "A_TECH"):
             if erp >= 3.0:
-                val_sc += 0.30
+                val_sc += 0.22
             elif erp < 1.0:
-                val_sc -= 0.25
+                val_sc -= 0.20
 
         if bias250 is not None:
             if bias250 <= -10.0:
-                val_sc += 0.35
+                val_sc += 0.25
             elif bias250 <= 0.0:
-                val_sc += 0.20
+                val_sc += 0.15
             elif bias250 >= 40.0:
-                val_sc -= 0.60
+                val_sc -= 0.45
             elif bias250 >= 25.0:
-                val_sc -= 0.35
-        val_sc = round(max(0.0, min(3.5, val_sc)), 2)
+                val_sc -= 0.25
+        val_sc = round(max(0.0, min(2.5, val_sc)), 2)
 
-        # ── ② 企业盈利是否改善 (0–2.5 分) ──────────────────────────────
-        earn_sc = (b6_sc / 2.0) * 1.60
-        if nom_gdp is not None:
-            if nom_gdp >= 6.5:
-                earn_sc += 0.30
-            elif nom_gdp >= 5.2:
-                earn_sc += 0.15
-            elif nom_gdp < 4.8:
-                earn_sc -= 0.15
-        if roe is not None:
-            if roe >= 13.0:
-                earn_sc += 0.60
-            elif roe >= 10.0:
-                earn_sc += 0.40
-            elif roe >= 8.0:
-                earn_sc += 0.25
-            else:
-                earn_sc += 0.10
-        else:
-            # 如中证A500未进蛋卷ROE表，按大中盘均衡ROE中性记0.35分
-            earn_sc += 0.35
-        earn_sc = round(max(0.0, min(2.5, earn_sc)), 2)
-
-        # ── ③ 宏观政策与内外流动性 (0–2.5 分) ──────────────────────────
+        # ── ③ 宏观政策与内外流动性 (0–2.0 分，20%) ──────────────────────
         if sp["region"] == "HK":
-            liq_sc = (b5_sc / 2.0) * 1.10
+            liq_sc = (b5_sc / 2.0) * 0.90
             if hibor_1m is not None:
                 if hibor_1m <= 3.5:
-                    liq_sc += 0.45
+                    liq_sc += 0.35
                 elif hibor_1m <= 4.5:
-                    liq_sc += 0.25
+                    liq_sc += 0.20
             if sb20 is not None:
                 if sb20 >= 300.0:
-                    liq_sc += 0.55
+                    liq_sc += 0.45
                 elif sb20 > 0.0:
-                    liq_sc += 0.30
+                    liq_sc += 0.25
             if ah_idx is not None:
                 if ah_idx >= 145.0:
-                    liq_sc += 0.40
+                    liq_sc += 0.30
                 elif ah_idx >= 135.0:
-                    liq_sc += 0.20
+                    liq_sc += 0.15
         else:
-            # 国内政策稳市托底 + 宽货币宽信用 + 海外流动性分母
-            dom_policy = (b3_sc / 2.0) * 0.80
+            dom_policy = (b3_sc / 2.0) * 0.65
             if lpr1 is not None and lpr1 <= 3.2:
-                dom_policy += 0.25
-            if shibor is not None and shibor <= 1.8:
                 dom_policy += 0.20
+            if shibor is not None and shibor <= 1.8:
+                dom_policy += 0.15
             if scissors is not None:
                 if scissors >= -1.0:
-                    dom_policy += 0.25
+                    dom_policy += 0.20
                 elif scissors >= -3.5:
-                    dom_policy += 0.10
+                    dom_policy += 0.08
             if loan_acc is not None:
                 if loan_acc >= 0.0:
-                    dom_policy += 0.15
+                    dom_policy += 0.12
                 elif loan_acc <= -15.0:
-                    dom_policy -= 0.10
-            liq_sc = min(1.50, max(0.0, dom_policy)) + (b5_sc / 2.0) * 1.00
-        liq_sc = round(max(0.0, min(2.5, liq_sc)), 2)
+                    dom_policy -= 0.08
+            liq_sc = min(1.20, max(0.0, dom_policy)) + (b5_sc / 2.0) * 0.80
+        liq_sc = round(max(0.0, min(2.0, liq_sc)), 2)
 
-        # ── ④ 情绪出清与低拥挤安全边际 (0–1.5 分) ──────────────────────
+        # ── ④ 情绪出清与低拥挤安全边际 (0–1.5 分，15%) ──────────────────
         crowd_sc = (b4_sc / 2.0) * 0.75 + (b2_sc / 2.0) * 0.75
         if sp["region"] == "A_TECH" and tmt_5d is not None and tmt_5d >= 36.0:
             crowd_sc -= 0.25
@@ -1179,17 +1442,17 @@ def score_offensive_assets(
 
         buy_total = round(val_sc + earn_sc + liq_sc + crowd_sc, 1)
 
-        # ── 独立牛市分批撤退压力分 (0–10 分，严格落实不怕卖飞) ─────────
+        # ── 独立牛市分批撤退压力分 (0–10 分，新增“缺业绩纯多头情绪博傻”惩罚) ─
         val_exit = 0.0
         if eff_pct is not None:
             if eff_pct >= 85.0:
-                val_exit = 4.0
+                val_exit = 3.8
             elif eff_pct >= 75.0:
-                val_exit = 3.0
+                val_exit = 2.8
             elif eff_pct >= 65.0:
-                val_exit = 2.0
+                val_exit = 1.8
             elif eff_pct >= 55.0:
-                val_exit = 1.0
+                val_exit = 0.9
         if pb_pct is not None and pb_pct >= 85.0:
             val_exit = max(val_exit, 3.2)
 
@@ -1203,49 +1466,97 @@ def score_offensive_assets(
                 bias_exit = 1.0
 
         mkt_top_exit = (top_card.total_score / 12.0) * 2.5
-        trend_exit = 1.0 if ((val_exit >= 2.0 or bias_exit >= 1.5) and below_ma20 is True) else 0.0
-        exit_pressure = round(min(10.0, val_exit + bias_exit + mkt_top_exit + trend_exit), 1)
+        trend_exit = 1.0 if ((val_exit >= 1.8 or bias_exit >= 1.5) and below_ma20 is True) else 0.0
+
+        # 反博傻加压：A股缺做空，估值抬升却无真业绩/真现金流支撑时主动提前触发警惕
+        weak_fundamentals = (
+            earn_sc < 2.0
+            or weak_cash
+            or severe_ar
+            or (dpn_yoy is not None and dpn_yoy < -5.0)
+        )
+        stretched_price = (
+            (eff_pct is not None and eff_pct >= 62.0)
+            or (pb_pct is not None and pb_pct >= 75.0)
+            or (bias250 is not None and bias250 >= 15.0)
+        )
+        anti_bubble_flag = False
+        bubble_exit = 0.0
+        if has_real_filings and weak_fundamentals and stretched_price:
+            bubble_exit = 2.2 if (weak_cash and severe_ar) else 1.5
+            anti_bubble_flag = True
+        elif has_real_filings and weak_fundamentals and (eff_pct is not None and eff_pct >= 45.0):
+            bubble_exit = 0.8
+            anti_bubble_flag = True
+
+        exit_pressure = round(min(10.0, val_exit + bias_exit + mkt_top_exit + trend_exit + bubble_exit), 1)
         if top_card.resonance_triggered:
             exit_pressure = max(exit_pressure, 8.5)
 
-        # ── 映射个人“无KPI·买低卖高”明确档位 ──────────────────────────
+        # ── 映射个人“无KPI·业绩优先·买低卖高”明确档位 ───────────────────
+        earnings_confirmed = earn_sc >= 2.2 and not severe_ar and not weak_cash
+        severe_bubble_warn = (
+            anti_bubble_flag
+            and stretched_price
+            and (weak_cash or severe_ar)
+        )
         if exit_pressure >= 7.5 or top_card.total_score >= 8.0 or top_card.resonance_triggered:
             light = "red"
             stage = "牛市撤退②档·坚决清仓"
-            action = "机械清零该进攻资产回中短债/高息红利！A股是周期市，绝不担心卖飞。"
-        elif exit_pressure >= 5.0 or top_card.total_score >= 6.5 or (pb_pct is not None and pb_pct >= 85.0):
-            light = "red" if (pb_pct is not None and pb_pct >= 85.0) else "yellow"
-            stage = "牛市撤退①档·分批兑现" if top_card.total_score >= 5.5 or (bias250 or 0.0) >= 15.0 else "估值偏贵·严禁追高/逢高兑现"
-            action = "停止新增买入！有仓位则分批兑现 30%–50% 浮盈，若跌破 MA20 则清零剩余仓位。"
+            action = "机械清零该进攻资产回中短债/高息红利！A股缺做空机制、情绪退潮极快，绝不担心卖飞。"
+        elif exit_pressure >= 5.0 or top_card.total_score >= 6.5 or (pb_pct is not None and pb_pct >= 85.0) or severe_bubble_warn:
+            light = "red" if ((pb_pct is not None and pb_pct >= 85.0) or (weak_cash and severe_ar) or exit_pressure >= 5.5) else "yellow"
+            if anti_bubble_flag and top_card.total_score < 5.5:
+                stage = "缺业绩支撑·防情绪博傻/逢高兑现"
+                action = "价格/估值偏贵但现金流或扣非业绩未跟上！停止追高，浮盈分批兑现 30%–50%，防范无基本面博傻回撤。"
+            else:
+                stage = "牛市撤退①档·分批兑现" if top_card.total_score >= 5.5 or (bias250 or 0.0) >= 15.0 else "估值偏贵·严禁追高/逢高兑现"
+                action = "停止新增买入！有仓位则分批兑现 30%–50% 浮盈，若跌破 MA20 则清零剩余仓位。"
         elif (
-            (buy_total >= 6.8 and (eff_pct is None or eff_pct <= 35.0))
-            or (bottom_card.total_score >= 8.5 and (eff_pct is None or eff_pct <= 45.0))
+            earnings_confirmed
+            and (
+                (buy_total >= 6.8 and (eff_pct is None or eff_pct <= 40.0))
+                or (bottom_card.total_score >= 8.5 and (eff_pct is None or eff_pct <= 48.0))
+            )
         ):
             light = "green"
-            stage = "熊市黄金布局·左侧重击"
-            action = "高赔率黄金区！发挥个人无 KPI 优势，分 3–4 批左侧建仓，忽略短期噪音。"
-        elif buy_total >= 5.4 and (eff_pct is None or eff_pct <= 50.0):
-            light = "green"
-            stage = "左侧试探定投区"
-            action = "历史估值赔率具吸引力，但盈利或流动性仍在磨底：仅用闲钱小批定投试探，保留主子弹等共振。"
+            stage = "熊市黄金布局·业绩估值双击"
+            action = "真业绩 + 低分位双击！发挥个人无 KPI 优势，分 3–4 批左侧重仓布局，忽略短期噪音。"
+        elif buy_total >= 5.4 and (eff_pct is None or eff_pct <= 52.0):
+            if not earnings_confirmed and has_real_filings:
+                light = "yellow"
+                stage = "仅估值便宜·待业绩现金流验证"
+                action = "估值虽不高但现金流/白条质量未达标，防范低估值陷阱！严控仓位，仅极轻仓观察或等待季报改善。"
+            else:
+                light = "green"
+                stage = "左侧试探定投区"
+                action = "业绩质量过关且估值具备安全边际，可分批定投收集筹码，保留主子弹等待共振。"
         else:
             light = "yellow"
             stage = "中性观察·严守子弹"
-            action = "估值分位、盈利改善与流动性尚未形成强共振，按兵不动，守住短债子弹与红利底仓。"
+            action = "真实业绩兑现、估值分位与流动性尚未形成高胜率共振，按兵不动，守住短债子弹与红利底仓。"
 
-        # 组装精炼一眼看懂理由
+        # 组装精炼一眼看懂理由（业绩与现金流放最前面！）
         val_parts: list[str] = []
+        if dpn_yoy is not None:
+            val_parts.append(f"扣非{dpn_yoy:+.1f}%")
+        if ocf_np is not None:
+            val_parts.append(f"净现比{ocf_np:.2f}x")
+        if fcf_np is not None:
+            val_parts.append(f"FCF/净利{fcf_np:.2f}x")
+        if ar_gap is not None:
+            val_parts.append(f"白条剪刀差{ar_gap:+.1f}pct")
         if pe is not None:
-            val_parts.append(f"PE {pe:.1f}x" + (f"({pe_pct:.0f}%分位)" if pe_pct is not None else ""))
+            val_parts.append(f"PE {pe:.1f}x" + (f"({pe_pct:.0f}%)" if pe_pct is not None else ""))
         if pb is not None:
-            val_parts.append(f"PB {pb:.2f}x" + (f"({pb_pct:.0f}%分位)" if pb_pct is not None else ""))
-        if eff_pct is not None:
-            val_parts.append(f"综合估值{eff_pct:.0f}%")
+            val_parts.append(f"PB {pb:.2f}x" + (f"({pb_pct:.0f}%)" if pb_pct is not None else ""))
         if diverge_flag:
             val_parts.append("⚠PE/PB严重背离(按PB防陷阱)")
+        if anti_bubble_flag:
+            val_parts.append("⚠缺业绩支撑防情绪博傻")
         if bias250 is not None:
             val_parts.append(f"MA250乖离{bias250:+.1f}%")
-        rationale = " | ".join(val_parts) if val_parts else "估值数据待补齐"
+        rationale = " | ".join(val_parts) if val_parts else "估值与财报数据待补齐"
 
         cards.append(
             OffensiveAssetScore(
@@ -1271,6 +1582,13 @@ def score_offensive_assets(
                 action_plan=action,
                 rationale=rationale,
                 metric_ids=sp["metric_ids"],
+                dpn_yoy=dpn_yoy,
+                ocf_np_ratio=ocf_np,
+                fcf_np_ratio=fcf_np,
+                ar_rev_gap=ar_gap,
+                earnings_basis=earnings_basis,
+                earnings_quality_tag=quality_tag,
+                anti_bubble_flag=anti_bubble_flag,
             )
         )
     return cards
@@ -1600,21 +1918,49 @@ def build_paradigm_checks(metrics: dict[str, MetricPoint]) -> list[ParadigmCheck
     )
 
     pred_pt = metrics.get("earnings_positive_rate")
-    checks.append(
-        ParadigmCheckItem(
-            name="3. 盈利广度代理 (A股业绩预告预喜率)",
-            current_reading=_fmt_metric_inline(metrics, "earnings_positive_rate"),
-            threshold_rule="全A归母净利中位数站上+5%且强制披露期业绩预喜率持续≥60%",
-            passed=(
-                (pred_pt.value >= 60.0 and pred_pt.note != "voluntary_small_sample")
-                if (pred_pt and pred_pt.available)
-                else None
-            ),
-            as_of=pred_pt.evidence.as_of if pred_pt else "-",
-            source_name=pred_pt.evidence.source_name if pred_pt else "东方财富业绩预告",
-            source_url=pred_pt.evidence.source_url if pred_pt else "https://data.eastmoney.com/bbsj/yjyg.html",
+    dpn_pt = metrics.get("corp_dpn_yoy_med")
+    ocf_pt = metrics.get("corp_ocf_np_ratio")
+    fcf_pt = metrics.get("corp_fcf_np_ratio")
+    ar_pt = metrics.get("corp_ar_rev_gap")
+    if dpn_pt and dpn_pt.available:
+        corp_passed = (
+            dpn_pt.value >= 5.0
+            and (ocf_pt is None or not ocf_pt.available or ocf_pt.value >= 1.0)
+            and (ar_pt is None or not ar_pt.available or ar_pt.value <= 3.0)
         )
-    )
+        checks.append(
+            ParadigmCheckItem(
+                name="3. 真实财报盈利与现金流质量 (扣非中位 / 净现比 / 白条剪刀差)",
+                current_reading=(
+                    f"扣非中位 {_fmt_metric_inline(metrics, 'corp_dpn_yoy_med')} "
+                    f"(广度 {_fmt_metric_inline(metrics, 'corp_dpn_pos_ratio')}) | "
+                    f"净现比 {_fmt_metric_inline(metrics, 'corp_ocf_np_ratio')} | "
+                    f"FCF/净利 {_fmt_metric_inline(metrics, 'corp_fcf_np_ratio')} | "
+                    f"白条剪刀差 {_fmt_metric_inline(metrics, 'corp_ar_rev_gap')}"
+                ),
+                threshold_rule="非金融龙头扣非净利中位≥+5% + 净现比≥1.0x + 应收−营收剪刀差≤+3pct（杜绝纸面利润与白条撑营收）",
+                passed=corp_passed,
+                as_of=dpn_pt.evidence.as_of,
+                source_name=dpn_pt.evidence.source_name,
+                source_url=dpn_pt.evidence.source_url,
+            )
+        )
+    else:
+        checks.append(
+            ParadigmCheckItem(
+                name="3. 盈利广度代理 (A股业绩预告预喜率)",
+                current_reading=_fmt_metric_inline(metrics, "earnings_positive_rate"),
+                threshold_rule="全A归母净利中位数站上+5%且强制披露期业绩预喜率持续≥60%",
+                passed=(
+                    (pred_pt.value >= 60.0 and pred_pt.note != "voluntary_small_sample")
+                    if (pred_pt and pred_pt.available)
+                    else None
+                ),
+                as_of=pred_pt.evidence.as_of if pred_pt else "-",
+                source_name=pred_pt.evidence.source_name if pred_pt else "东方财富业绩预告",
+                source_url=pred_pt.evidence.source_url if pred_pt else "https://data.eastmoney.com/bbsj/yjyg.html",
+            )
+        )
 
     off_pt = metrics.get("offshore_etf_20d_chg")
     sb_pt = metrics.get("southbound_20d_yi")
@@ -1633,6 +1979,26 @@ def build_paradigm_checks(metrics: dict[str, MetricPoint]) -> list[ParadigmCheck
             source_url=off_pt.evidence.source_url if off_pt else "https://data.eastmoney.com/hsgt/index.html",
         )
     )
+
+    if ar_pt and ar_pt.available:
+        checks.append(
+            ParadigmCheckItem(
+                name="5. 产业链“白条”与周转账期监控 (应收同比 / DSO / DPO)",
+                current_reading=(
+                    f"应收同比 {_fmt_metric_inline(metrics, 'corp_ar_yoy_med')} | "
+                    f"应收−营收 {_fmt_metric_inline(metrics, 'corp_ar_rev_gap')} | "
+                    f"DSO {_fmt_metric_inline(metrics, 'corp_dso_days')} / DPO {_fmt_metric_inline(metrics, 'corp_dpo_days')}"
+                ),
+                threshold_rule="应收账款增速回落至营收/名义GDP增速以内（剪刀差 ≤ +2.0pct）且 FCF/净利 ≥ 0.50x",
+                passed=(
+                    ar_pt.value <= 2.0
+                    and (fcf_pt is None or not fcf_pt.available or fcf_pt.value >= 0.50)
+                ),
+                as_of=ar_pt.evidence.as_of,
+                source_name=ar_pt.evidence.source_name,
+                source_url=ar_pt.evidence.source_url,
+            )
+        )
     return checks
 
 
@@ -1667,9 +2033,23 @@ def _rotation_checks(
     complete = all(value is not None for value in valuation) and valuation[0] > 0 and valuation[1] >= 0
     cheap = complete and scores["B1"] >= 1.5
     earnings = _val(metrics, "earnings_positive_rate")
-    verified = (earnings is not None and 60 <= earnings <= 100
-                and metrics["earnings_positive_rate"].note != "voluntary_small_sample"
-                and scores["B6"] >= 1.5 and (_val(metrics, "pmi_mfg") or 0) >= 50)
+    corp_dpn = _val(metrics, "corp_dpn_yoy_med")
+    corp_dpn_pos = _val(metrics, "corp_dpn_pos_ratio")
+    corp_ocf_np = _val(metrics, "corp_ocf_np_ratio")
+    corp_ar_gap = _val(metrics, "corp_ar_rev_gap")
+    formal_verified = (
+        corp_dpn is not None and corp_dpn >= 5.0
+        and (corp_dpn_pos is None or corp_dpn_pos >= 55.0)
+        and (corp_ocf_np is None or corp_ocf_np >= 1.0)
+        and (corp_ar_gap is None or corp_ar_gap <= 3.0)
+        and scores["B6"] >= 1.5
+    )
+    forecast_verified = (
+        earnings is not None and 60 <= earnings <= 100
+        and metrics["earnings_positive_rate"].note != "voluntary_small_sample"
+        and scores["B6"] >= 1.5 and (_val(metrics, "pmi_mfg") or 0) >= 50
+    )
+    verified = formal_verified or forecast_verified
     margin = _val(metrics, "margin_20d_chg_pct")
     deleveraging = margin is not None and margin <= -8
     alerts = {
@@ -1733,7 +2113,7 @@ def evaluate_framework_report(
               "ppi_yoy": 80, "cpi_yoy": 80, "m1_m2_scissors": 80, "rmb_loan_acc_yoy": 80,
               "lpr_1y": 45, "lpr_5y": 45, "gdp_nominal_yoy": 150, "gdp_real_yoy": 150}
     usable = {key: point for key, point in metrics.items() if point.status == "live" and _val(metrics, key) is not None
-              and _recent(point.evidence.as_of, today, limits.get(key, 7))}
+              and _recent(point.evidence.as_of, today, limits.get(key, 210 if point.category == "fundamentals" else 7))}
     current = [item for item in indices if _recent(item.as_of, today, 7)]
     excluded = sorted(key for key, point in metrics.items() if point.available and key not in usable)
     if excluded:

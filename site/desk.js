@@ -46,7 +46,7 @@ function rotationDesk(view){
     const causes=macro.blocked&&macro.missing.length?"缺少 "+macro.missing.join("、")+"。暂停调整试算。":
       macro.veto.join("、")||(macro.limited?"资金初步企稳或盈利待确认，降低单次试算上限。":"仍须逐项核对价格与持仓。");
     top.replaceChildren(
-      h("div",{class:"dateline"},h("span",null,h("strong",null,"A股与港股 · 低β框架 V3.0"),"　沪深300行情 ",marketDay||"待核对"),
+      h("div",{class:"dateline"},h("span",null,h("i",{class:"live-dot","aria-hidden":"true"}),h("strong",null,"A股与港股 · 低β框架 V3.1 业绩优先"),"　沪深300行情 ",marketDay||"待核对"),
         h("span",null,fmtTime(view.data.generated_at)," 生成 · 每天 20:30 启动更新")),
       h("div",{class:"hero-grid"},h("div",{class:"lead"},
         h("span",{class:"flag"+(macro.caution?" caution":"")},summary?
@@ -55,7 +55,8 @@ function rotationDesk(view){
         action&&h("p",{class:"advice"},action.gap!=null&&h("b",null,"现金缺口 ",money(action.gap),"。"),
           action.pick&&h("b",null,`${action.pick.action}仓试算上限 ${money(action.pick.size)}。`),action.note),
         h("div",{class:"tools"},button(book?"更换本地文件":"导入本地持仓",()=>picker.click(),true),
-          h("a",{href:book?"#position":"#styles"},book?"查看我的组合 ↓":"看风格估值 ↓")),error),
+          h("a",{class:"desk-btn",href:"#fundamentals"},"看财报与防白条 ↓"),
+          h("a",{href:book?"#position":"#strategy"},book?"查看我的组合 ↓":"看 V3 评分 ↓")),error),
         h("div",{class:"price-board"},h("div",{class:"between"},h("h3",null,"资金方向变了吗？"),h("small",null,"人民币 · 各组独立刻度")),
           flow("融资余额变化",macro.previous,macro.margin,"5日"),
           flow("宽基 ETF 份额变化估算",macro.priorFlow,macro.flow,"2周"),
@@ -314,7 +315,7 @@ function rotationDesk(view){
     }
   });
   render();
-  root.append(picker,top,strategyPanel(view),styles,position,correlation());
+  root.append(picker,top,fundamentalsPanel(view),strategyPanel(view),styles,position,correlation());
   function checkAge(){
     if(dayInChina()!==today || (!outdated&&Date.now()-Date.parse(view.data.generated_at)>36*36e5)){
       render();

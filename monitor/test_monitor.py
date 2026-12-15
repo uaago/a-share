@@ -27,6 +27,8 @@ from monitor.models import (
 )
 from monitor.news import NewsItem, classify_and_filter, normalize_headline
 from monitor.providers import (
+    compute_index_constituent_fundamentals,
+    compute_nonfin_fundamental_stats,
     compute_rolling_erp_stats,
     compute_weighted_constituent_stats,
     parse_eastmoney_jjcc_boxes,
@@ -621,6 +623,106 @@ class FrameworkMonitorTests(unittest.TestCase):
         self.assertIn("红利低波100", text_body)
         self.assertIn("南方标普红利50", text_body)
         self.assertIn("中证A500", text_body)
+
+    def test_corporate_fundamentals_parsers_and_weighted_median(self):
+        # 构造 5 家非金融公司 + 1 家银行（银行必须被剔除出非金融口径）
+        inc_rows = [
+            {"SECURITY_CODE": "601398", "INDUSTRY_NAME": "银行", "TOTAL_OPERATE_INCOME": 5e11, "OPERATE_COST": 2e11,
+             "PARENT_NETPROFIT": 2e11, "TOI_RATIO": 1.0, "PARENT_NETPROFIT_RATIO": 2.0, "DPN_RATIO": 2.0},
+            {"SECURITY_CODE": "000001", "INDUSTRY_NAME": "电子", "TOTAL_OPERATE_INCOME": 100e8, "OPERATE_COST": 60e8,
+             "PARENT_NETPROFIT": 10e8, "TOI_RATIO": 10.0, "PARENT_NETPROFIT_RATIO": 12.0, "DPN_RATIO": 15.0},
+            {"SECURITY_CODE": "000002", "INDUSTRY_NAME": "机械设备", "TOTAL_OPERATE_INCOME": 100e8, "OPERATE_COST": 70e8,
+             "PARENT_NETPROFIT": 10e8, "TOI_RATIO": 5.0, "PARENT_NETPROFIT_RATIO": 4.0, "DPN_RATIO": 6.0},
+            {"SECURITY_CODE": "000003", "INDUSTRY_NAME": "汽车", "TOTAL_OPERATE_INCOME": 100e8, "OPERATE_COST": 80e8,
+             "PARENT_NETPROFIT": 10e8, "TOI_RATIO": 4.0, "PARENT_NETPROFIT_RATIO": 2.0, "DPN_RATIO": 3.0},
+            {"SECURITY_CODE": "000004", "INDUSTRY_NAME": "建筑装饰", "TOTAL_OPERATE_INCOME": 100e8, "OPERATE_COST": 85e8,
+             "PARENT_NETPROFIT": 10e8, "TOI_RATIO": 2.0, "PARENT_NETPROFIT_RATIO": -5.0, "DPN_RATIO": -8.0},
+            {"SECURITY_CODE": "000005", "INDUSTRY_NAME": "电力设备", "TOTAL_OPERATE_INCOME": 100e8, "OPERATE_COST": 75e8,
+             "PARENT_NETPROFIT": 10e8, "TOI_RATIO": 6.0, "PARENT_NETPROFIT_RATIO": 8.0, "DPN_RATIO": 10.0},
+        ]
+        bal_map = {
+            f"00000{i}": {
+                "ACCOUNTS_RECE": 20e8, "ACCOUNTS_RECE_RATIO": 14.0,
+                "ACCOUNTS_PAYABLE": 30e8, "ACCOUNTS_PAYABLE_RATIO": 9.0,
+            }
+            for i in range(1, 6)
+        }
+        cf_map = {
+            f"00000{i}": {"NETCASH_OPERATE": 12e8, "CONSTRUCT_LONG_ASSET": 7e8}
+            for i in range(1, 6)
+        }
+        stats = compute_nonfin_fundamental_stats(inc_rows, bal_map, cf_map, period_days=273)
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["sample_count"], 5)
+        self.assertAlmostEqual(stats["dpn_yoy_med"], 6.0, places=2)
+        self.assertAlmostEqual(stats["dpn_pos_ratio"], 80.0, places=1)
+        self.assertAlmostEqual(stats["ocf_np_ratio"], 1.20, places=2)
+        self.assertAlmostEqual(stats["fcf_np_ratio"], 0.50, places=2)
+        self.assertAlmostEqual(stats["ar_rev_gap_med"], 9.0, places=2)  # 14 - 5 = 9.0
+        self.assertGreater(stats["dso_days_med"], 50.0)
+        self.assertGreater(stats["dpo_days_med"], 90.0)
+
+        # 验证指数成分股加权中位数抗单只低基数暴涨失真
+        inc_map = {r["SECURITY_CODE"]: r for r in inc_rows}
+        inc_map["000001"]["DPN_RATIO"] = 500.0  # 极端离群值
+        constituents = [("000001", "A", 10.0), ("000002", "B", 35.0), ("000003", "C", 35.0), ("000004", "D", 20.0)]
+        ist = compute_index_constituent_fundamentals(constituents, inc_map, bal_map, cf_map)
+        self.assertIsNotNone(ist)
+        self.assertAlmostEqual(ist["dpn_yoy"], 3.0, places=2)  # 加权中位数不受 500% 极端值拉偏
+        self.assertAlmostEqual(ist["ocf_np"], 1.20, places=2)
+        self.assertAlmostEqual(ist["fcf_np"], 0.50, places=2)
+
+    def test_earnings_first_scoring_white_slip_and_anti_bubble(self):
+        # 对比：A500 真业绩+真现金+低白条 vs 中证500 负FCF+高白条+偏高估值 -> 必须明显拉开差距且中证500触发防博傻
+        now = datetime(2026, 12, 15, 20, 30, tzinfo=LOCAL_TZ)
+        def _fmp(mid, val, cat="fundamentals", as_of="2026-09-30"):
+            pt = _mp(mid, cat, mid, val)
+            pt.evidence.as_of = as_of
+            return pt
+
+        metrics = {
+            "cn10y_yield": _fmp("cn10y_yield", 1.55, "valuation", "2026-12-15"),
+            "csi_all_pe": _fmp("csi_all_pe", 17.0, "valuation", "2026-12-15"),
+            "hs300_dy": _fmp("hs300_dy", 3.1, "valuation", "2026-12-15"),
+            "hs300_erp": _fmp("hs300_erp", 6.0, "valuation", "2026-12-15"),
+            "csi_a500_pe_ttm": _fmp("csi_a500_pe_ttm", 13.0, "offensive_val", "2026-12-15"),
+            "csi_a500_pe_hist_pct": _fmp("csi_a500_pe_hist_pct", 28.0, "offensive_val", "2026-12-15"),
+            "csi_a500_dpn_yoy": _fmp("csi_a500_dpn_yoy", 14.0),
+            "csi_a500_ocf_np": _fmp("csi_a500_ocf_np", 1.45),
+            "csi_a500_fcf_np": _fmp("csi_a500_fcf_np", 0.58),
+            "csi_a500_ar_gap": _fmp("csi_a500_ar_gap", 0.4),
+            "csi500_pe": _fmp("csi500_pe", 28.0, "offensive_val", "2026-12-15"),
+            "csi500_pe_pct": _fmp("csi500_pe_pct", 68.0, "offensive_val", "2026-12-15"),
+            "csi500_pb": _fmp("csi500_pb", 2.1, "offensive_val", "2026-12-15"),
+            "csi500_pb_pct": _fmp("csi500_pb_pct", 66.0, "offensive_val", "2026-12-15"),
+            "csi500_dpn_yoy": _fmp("csi500_dpn_yoy", 4.0),
+            "csi500_ocf_np": _fmp("csi500_ocf_np", 0.35),
+            "csi500_fcf_np": _fmp("csi500_fcf_np", -0.45),
+            "csi500_ar_gap": _fmp("csi500_ar_gap", 6.5),
+            "corp_dpn_yoy_med": _fmp("corp_dpn_yoy_med", 4.1),
+            "corp_dpn_pos_ratio": _fmp("corp_dpn_pos_ratio", 56.0),
+            "corp_ocf_np_ratio": _fmp("corp_ocf_np_ratio", 1.50),
+            "corp_fcf_np_ratio": _fmp("corp_fcf_np_ratio", 0.40),
+            "corp_ar_rev_gap": _fmp("corp_ar_rev_gap", 3.8),
+        }
+        report = evaluate_framework_report(
+            generated_at=now, trigger_label="财报测试", indices=[], etf_flows=[], top_industries=[],
+            metrics=metrics, policy_news=[], institution_news=[], warnings=[],
+        )
+        # 2026-09-30 季报距 2026-12-15 约 76 天，必须全部通过 210 天时效检查进入 eligible
+        self.assertIn("csi_a500_dpn_yoy", report.position_plan.checks["eligible"])
+        self.assertIn("corp_ar_rev_gap", report.position_plan.checks["eligible"])
+        self.assertFalse(any("双评分排除" in w for w in report.warnings))
+
+        a500 = next(c for c in report.offensive_cards if c.code == "000510")
+        c500 = next(c for c in report.offensive_cards if c.code == "000905")
+        self.assertGreaterEqual(a500.earnings_score, 2.9)
+        self.assertLessEqual(c500.earnings_score, 1.5)
+        self.assertGreater(a500.total_buy_score, c500.total_buy_score + 2.0)
+        self.assertTrue(c500.anti_bubble_flag)
+        self.assertEqual(c500.light, "red")
+        self.assertIn("防情绪博傻", c500.stage_label)
+        self.assertEqual(len(report.paradigm_checks), 5)
 
 
 if __name__ == "__main__":

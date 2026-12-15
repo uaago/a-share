@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import json
 import logging
@@ -1042,12 +1043,13 @@ def collect_dividend_and_offensive_metrics(
     danjuan_map: dict[str, dict],
     storage,
     warnings: list[str],
-) -> None:
+) -> list[tuple[str, str, float]]:
     """采集红利双雄(红利低波100/南方标普红利50)股息率与全进攻资产(中证A500及宽基/成长/港股)历史估值分位。"""
     fetched = _now_str()
     today_s = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
     cn10y_pt = metrics.get("cn10y_yield")
     cn10y_latest = cn10y_pt.value if (cn10y_pt and cn10y_pt.available) else None
+    sp_div50_holdings: list[tuple[str, str, float]] = []
 
     # 1) 红利低波100 (930955) 近5年官方 PE 历史分位 + 本地 SQLite 股息率归档
     try:
@@ -1099,6 +1101,7 @@ def collect_dividend_and_offensive_metrics(
         full_box = next((b for b in boxes if sum(x[2] for x in b[1]) >= 75.0), None)
         if full_box is None:
             raise ValueError("缺少覆盖至少 75% 净值的持仓明细")
+        sp_div50_holdings = list(full_box[1])
         latest_q_box = boxes[0] if boxes[0][0] != full_box[0] else None
         all_codes = [c for c, _, _ in full_box[1]]
         if latest_q_box:
@@ -1359,6 +1362,8 @@ def collect_dividend_and_offensive_metrics(
                     raw_excerpt=f"{dj_sym}: DY={dy_pct:.2f}%, PE={item.get('pe')}, PB={item.get('pb')}",
                 ),
             )
+
+    return sp_div50_holdings
 
 
 def _fetch_sina_industry_fallback() -> tuple[list[IndustryShareItem], str]:
@@ -2826,6 +2831,723 @@ def collect_earnings_and_macro_metrics(
         warnings.append(f"GDP 实际/名义增速抓取失败: {exc}")
 
 
+_FINANCIAL_INDUSTRY_KEYWORDS = ("银行", "保险", "证券", "多元金融", "信托", "非银金融", "金融")
+
+
+def _is_financial_industry(industry_name: str) -> bool:
+    s = str(industry_name or "")
+    return any(k in s for k in _FINANCIAL_INDUSTRY_KEYWORDS)
+
+
+def _report_period_days(report_date: str) -> int:
+    if report_date.endswith("-03-31"):
+        return 90
+    if report_date.endswith("-06-30"):
+        return 181
+    if report_date.endswith("-09-30"):
+        return 273
+    return 365
+
+
+def _report_period_label(report_date: str) -> str:
+    if len(report_date) < 10:
+        return report_date
+    yr = report_date[:4]
+    md = report_date[5:10]
+    mapping = {"03-31": "一季报", "06-30": "中报", "09-30": "三季报", "12-31": "年报"}
+    return f"{yr}年{mapping.get(md, md)}"
+
+
+def _detect_latest_financial_report_date(now: datetime | None = None) -> tuple[str, int, str]:
+    """自动探测东方财富全A正式财报最新已披露完整的报告期（公司数 ≥ 1500）。"""
+    cur = now or datetime.now(LOCAL_TZ)
+    candidates: list[str] = []
+    for yr in (cur.year, cur.year - 1, cur.year - 2):
+        for md in ("12-31", "09-30", "06-30", "03-31"):
+            dt_str = f"{yr}-{md}"
+            if dt_str <= cur.strftime("%Y-%m-%d"):
+                candidates.append(dt_str)
+
+    last_url = ""
+    for rep_dt in candidates[:8]:
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            + urllib.parse.urlencode(
+                {
+                    "reportName": "RPT_DMSK_FN_INCOME",
+                    "columns": "SECURITY_CODE,REPORT_DATE",
+                    "filter": f"(REPORT_DATE='{rep_dt}')",
+                    "pageNumber": "1",
+                    "pageSize": "1",
+                }
+            )
+        )
+        last_url = url
+        try:
+            data = http_get_json(url, timeout=12, retries=2)
+            res = (data if isinstance(data, dict) else {}).get("result") or {}
+            cnt = int(res.get("count") or 0)
+            if cnt >= 1500:
+                return rep_dt, cnt, url
+        except Exception:
+            continue
+    raise ValueError(f"未探测到已完整披露的A股正式财报期 ({last_url})")
+
+
+def _fetch_em_financial_rows_by_codes(
+    report_name: str,
+    columns: str,
+    report_date: str,
+    codes: list[str],
+    batch_size: int = 55,
+) -> tuple[dict[str, dict], str]:
+    """按股票代码分批拉取东方财富正式财报表（利润表/资产负债表/现金流量表）。"""
+    uniq = sorted({c.strip() for c in codes if c and c.strip()})
+    out: dict[str, dict] = {}
+    first_url = ""
+    for i in range(0, len(uniq), batch_size):
+        chunk = uniq[i : i + batch_size]
+        in_expr = ",".join(f'"{c}"' for c in chunk)
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            + urllib.parse.urlencode(
+                {
+                    "reportName": report_name,
+                    "columns": columns,
+                    "filter": f"(REPORT_DATE='{report_date}')(SECURITY_CODE in ({in_expr}))",
+                    "pageNumber": "1",
+                    "pageSize": str(max(len(chunk) + 10, 60)),
+                }
+            )
+        )
+        if not first_url:
+            first_url = url
+        data = http_get_json(url, timeout=15, retries=2)
+        rows = ((data if isinstance(data, dict) else {}).get("result") or {}).get("data") or []
+        for r in rows:
+            sc = str(r.get("SECURITY_CODE") or "").strip()
+            if sc:
+                out[sc] = r
+        if i + batch_size < len(uniq):
+            time.sleep(0.08)
+    return out, first_url
+
+
+def _fetch_csindex_close_weights(index_code: str, top_n: int = 35) -> tuple[str, list[tuple[str, str, float]], str]:
+    """拉取中证指数官网官方成分股权重文件 closeweight.xls，返回 (日期, [(代码, 名称, 权重%)], url)。"""
+    url = (
+        "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/"
+        f"closeweight/{index_code}closeweight.xls"
+    )
+    raw = http_get_bytes(url, headers=CSINDEX_HEADERS, timeout=20, retries=2)
+    rows = parse_biff8_xls(raw)
+    if len(rows) < 2:
+        raise ValueError(f"CSIndex {index_code} closeweight.xls 无数据")
+
+    header = [str(x).strip() for x in rows[0]]
+    code_idx = next((i for i, h in enumerate(header) if "成分券代码" in h or "Constituent Code" in h), 4)
+    name_idx = next((i for i, h in enumerate(header) if "成分券名称" in h or "Constituent Name" in h), 5)
+    wt_idx = next((i for i, h in enumerate(header) if "权重" in h or "Weight" in h), len(header) - 1)
+
+    parsed: list[tuple[str, str, float]] = []
+    as_of = ""
+    for row in rows[1:]:
+        if len(row) <= max(code_idx, name_idx, wt_idx):
+            continue
+        if not as_of and row[0]:
+            as_of = _fmt_date_ymd(str(row[0]))
+        code = str(row[code_idx]).strip().zfill(6) if str(row[code_idx]).strip().isdigit() else str(row[code_idx]).strip()
+        name = str(row[name_idx]).strip()
+        wt = safe_float(row[wt_idx])
+        if len(code) == 6 and code.isdigit() and wt is not None and wt > 0:
+            parsed.append((code, name, float(wt)))
+    parsed.sort(key=lambda x: x[2], reverse=True)
+    return as_of, parsed[:top_n], url
+
+
+def compute_nonfin_fundamental_stats(
+    income_rows: list[dict],
+    balance_map: dict[str, dict],
+    cashflow_map: dict[str, dict],
+    period_days: int = 273,
+) -> dict | None:
+    """计算全A非金融核心龙头正式财报基本面与现金流/白条质量统计（纯函数，便于单测）。"""
+    nonfin = [
+        r for r in income_rows
+        if str(r.get("SECURITY_CODE") or "").strip()
+        and not _is_financial_industry(str(r.get("INDUSTRY_NAME") or ""))
+    ]
+    if not nonfin:
+        return None
+
+    rev_yoy: list[float] = []
+    np_yoy: list[float] = []
+    dpn_yoy: list[float] = []
+    ocf_np_list: list[float] = []
+    ar_yoy: list[float] = []
+    ap_yoy: list[float] = []
+    ar_rev_gaps: list[float] = []
+    dso_list: list[float] = []
+    dpo_list: list[float] = []
+
+    sum_np = 0.0
+    sum_ocf = 0.0
+    sum_fcf = 0.0
+    fcf_pos = 0
+    fcf_total_cnt = 0
+    total_ar = 0.0
+    total_ap = 0.0
+
+    for r in nonfin:
+        code = str(r.get("SECURITY_CODE") or "").strip()
+        rev = safe_float(r.get("TOTAL_OPERATE_INCOME"))
+        cost = safe_float(r.get("OPERATE_COST"))
+        np_v = safe_float(r.get("PARENT_NETPROFIT"))
+        r_yoy = safe_float(r.get("TOI_RATIO"))
+        n_yoy = safe_float(r.get("PARENT_NETPROFIT_RATIO"))
+        d_yoy = safe_float(r.get("DPN_RATIO"))
+
+        if r_yoy is not None and -95.0 <= r_yoy <= 500.0:
+            rev_yoy.append(r_yoy)
+        if n_yoy is not None and -500.0 <= n_yoy <= 1000.0:
+            np_yoy.append(n_yoy)
+        if d_yoy is not None and -500.0 <= d_yoy <= 1000.0:
+            dpn_yoy.append(d_yoy)
+
+        bal = balance_map.get(code)
+        if bal:
+            ar = safe_float(bal.get("ACCOUNTS_RECE"))
+            ap = safe_float(bal.get("ACCOUNTS_PAYABLE"))
+            a_yoy = safe_float(bal.get("ACCOUNTS_RECE_RATIO"))
+            p_yoy = safe_float(bal.get("ACCOUNTS_PAYABLE_RATIO"))
+            if ar is not None and ar >= 0:
+                total_ar += ar
+                if rev is not None and rev > 0:
+                    dso = (ar / rev) * period_days
+                    if 0.0 <= dso <= 730.0:
+                        dso_list.append(dso)
+            if ap is not None and ap >= 0:
+                total_ap += ap
+                if cost is not None and cost > 0:
+                    dpo = (ap / cost) * period_days
+                    if 0.0 <= dpo <= 730.0:
+                        dpo_list.append(dpo)
+            if a_yoy is not None and -95.0 <= a_yoy <= 500.0:
+                ar_yoy.append(a_yoy)
+                if r_yoy is not None and -95.0 <= r_yoy <= 500.0:
+                    ar_rev_gaps.append(a_yoy - r_yoy)
+            if p_yoy is not None and -95.0 <= p_yoy <= 500.0:
+                ap_yoy.append(p_yoy)
+
+        cf = cashflow_map.get(code)
+        if cf:
+            ocf = safe_float(cf.get("NETCASH_OPERATE"))
+            capex = safe_float(cf.get("CONSTRUCT_LONG_ASSET")) or 0.0
+            if ocf is not None:
+                fcf = ocf - max(0.0, capex)
+                fcf_total_cnt += 1
+                if fcf > 0:
+                    fcf_pos += 1
+                if np_v is not None:
+                    sum_np += np_v
+                    sum_ocf += ocf
+                    sum_fcf += fcf
+                    if np_v > 0:
+                        ratio = ocf / np_v
+                        if -20.0 <= ratio <= 20.0:
+                            ocf_np_list.append(ratio)
+
+    if not rev_yoy and not dpn_yoy:
+        return None
+
+    return {
+        "sample_count": len(nonfin),
+        "rev_yoy_med": round(statistics.median(rev_yoy), 2) if rev_yoy else None,
+        "rev_pos_ratio": round(sum(1 for x in rev_yoy if x > 0) / len(rev_yoy) * 100.0, 1) if rev_yoy else None,
+        "np_yoy_med": round(statistics.median(np_yoy), 2) if np_yoy else None,
+        "np_pos_ratio": round(sum(1 for x in np_yoy if x > 0) / len(np_yoy) * 100.0, 1) if np_yoy else None,
+        "dpn_yoy_med": round(statistics.median(dpn_yoy), 2) if dpn_yoy else None,
+        "dpn_pos_ratio": round(sum(1 for x in dpn_yoy if x > 0) / len(dpn_yoy) * 100.0, 1) if dpn_yoy else None,
+        "ocf_np_ratio": round(sum_ocf / sum_np, 2) if sum_np > 0 and fcf_total_cnt >= 5 else None,
+        "ocf_np_med": round(statistics.median(ocf_np_list), 2) if ocf_np_list else None,
+        "fcf_np_ratio": round(sum_fcf / sum_np, 2) if sum_np > 0 and fcf_total_cnt >= 5 else None,
+        "fcf_total_yi": round(sum_fcf / 1e8, 1) if fcf_total_cnt >= 5 else None,
+        "fcf_pos_ratio": round(fcf_pos / fcf_total_cnt * 100.0, 1) if fcf_total_cnt >= 5 else None,
+        "ar_yoy_med": round(statistics.median(ar_yoy), 2) if ar_yoy else None,
+        "ar_rev_gap_med": round(statistics.median(ar_rev_gaps), 2) if ar_rev_gaps else None,
+        "ar_worse_ratio": round(sum(1 for x in ar_rev_gaps if x > 3.0) / len(ar_rev_gaps) * 100.0, 1) if ar_rev_gaps else None,
+        "ap_yoy_med": round(statistics.median(ap_yoy), 2) if ap_yoy else None,
+        "dso_days_med": round(statistics.median(dso_list), 1) if dso_list else None,
+        "dpo_days_med": round(statistics.median(dpo_list), 1) if dpo_list else None,
+        "total_ar_trillion": round(total_ar / 1e12, 2) if total_ar > 0 else None,
+        "total_ap_trillion": round(total_ap / 1e12, 2) if total_ap > 0 else None,
+        "matched_cf_count": fcf_total_cnt,
+        "matched_ar_count": len(ar_rev_gaps),
+    }
+
+
+def _weighted_median(pairs: list[tuple[float, float]]) -> float | None:
+    """按权重计算加权中位数（抗个别低基数暴涨/暴跌成分股扭曲）。"""
+    valid = [(float(w), float(v)) for w, v in pairs if w > 0]
+    if not valid:
+        return None
+    valid.sort(key=lambda x: x[1])
+    half = sum(w for w, _ in valid) * 0.5
+    acc = 0.0
+    for w, v in valid:
+        acc += w
+        if acc >= half:
+            return v
+    return valid[-1][1]
+
+
+def compute_index_constituent_fundamentals(
+    constituents: list[tuple[str, str, float]],
+    income_map: dict[str, dict],
+    balance_map: dict[str, dict],
+    cashflow_map: dict[str, dict],
+) -> dict | None:
+    """计算指数成分股穿透后的真实扣非净利增速（加权中位数）、非金融净现比/FCF/净利与应收剪刀差（纯函数）。"""
+    if not constituents:
+        return None
+
+    dpn_pairs: list[tuple[float, float]] = []  # (weight, dpn_yoy)
+    rev_pairs: list[tuple[float, float]] = []
+    dpn_pos_w = 0.0
+    dpn_tot_w = 0.0
+    ar_gaps: list[float] = []
+    sum_np_nf = 0.0
+    sum_ocf_nf = 0.0
+    sum_fcf_nf = 0.0
+    nonfin_cf_cnt = 0
+    matched_cnt = 0
+    matched_w = 0.0
+    total_w = sum(max(0.0, float(w)) for _, _, w in constituents)
+
+    for code, _, wt in constituents:
+        w = max(0.01, float(wt))
+        inc = income_map.get(code)
+        if not inc:
+            continue
+        matched_cnt += 1
+        matched_w += float(wt)
+        is_fin = _is_financial_industry(str(inc.get("INDUSTRY_NAME") or ""))
+
+        r_yoy = safe_float(inc.get("TOI_RATIO"))
+        if r_yoy is not None and -95.0 <= r_yoy <= 500.0:
+            rev_pairs.append((w, r_yoy))
+
+        d_yoy = safe_float(inc.get("DPN_RATIO"))
+        if d_yoy is None:
+            d_yoy = safe_float(inc.get("PARENT_NETPROFIT_RATIO"))
+        if d_yoy is not None and -500.0 <= d_yoy <= 1000.0:
+            dpn_pairs.append((w, d_yoy))
+            dpn_tot_w += w
+            if d_yoy > 0:
+                dpn_pos_w += w
+
+        if is_fin:
+            continue
+
+        np_v = safe_float(inc.get("PARENT_NETPROFIT"))
+        bal = balance_map.get(code)
+        if bal:
+            a_yoy = safe_float(bal.get("ACCOUNTS_RECE_RATIO"))
+            if a_yoy is not None and r_yoy is not None and -95.0 <= a_yoy <= 500.0 and -95.0 <= r_yoy <= 500.0:
+                ar_gaps.append(max(-80.0, min(120.0, a_yoy - r_yoy)))
+
+        cf = cashflow_map.get(code)
+        if cf and np_v is not None:
+            ocf = safe_float(cf.get("NETCASH_OPERATE"))
+            capex = safe_float(cf.get("CONSTRUCT_LONG_ASSET")) or 0.0
+            if ocf is not None:
+                fcf = ocf - max(0.0, capex)
+                nonfin_cf_cnt += 1
+                sum_np_nf += np_v
+                sum_ocf_nf += ocf
+                sum_fcf_nf += fcf
+
+    if matched_cnt < 3:
+        return None
+
+    dpn_med = _weighted_median(dpn_pairs)
+    rev_med = _weighted_median(rev_pairs)
+    dpn_pos_ratio = round(dpn_pos_w / dpn_tot_w * 100.0, 1) if dpn_tot_w > 0 else None
+    ocf_np = round(sum_ocf_nf / sum_np_nf, 2) if (nonfin_cf_cnt >= 3 and sum_np_nf > 0) else None
+    fcf_np = round(sum_fcf_nf / sum_np_nf, 2) if (nonfin_cf_cnt >= 3 and sum_np_nf > 0) else None
+    ar_gap = round(statistics.median(ar_gaps), 2) if len(ar_gaps) >= 3 else None
+
+    return {
+        "matched_count": matched_cnt,
+        "total_count": len(constituents),
+        "weight_coverage_pct": round(matched_w, 1) if total_w > 0 else 0.0,
+        "rev_yoy": round(rev_med, 2) if rev_med is not None else None,
+        "dpn_yoy": round(dpn_med, 2) if dpn_med is not None else None,
+        "dpn_pos_ratio": dpn_pos_ratio,
+        "ocf_np": ocf_np,
+        "fcf_np": fcf_np,
+        "ar_gap": ar_gap,
+        "nonfin_cf_count": nonfin_cf_cnt,
+        "nonfin_ar_count": len(ar_gaps),
+    }
+
+
+def collect_corporate_fundamentals_metrics(
+    metrics: dict[str, MetricPoint],
+    sp_div50_holdings: list[tuple[str, str, float]],
+    warnings: list[str],
+) -> None:
+    """采集上市公司正式财报（扣非盈利、真现金流 OCF/FCF、应收白条剪刀差、DSO/DPO）与核心指数成分股穿透基本面。"""
+    fetched = _now_str()
+    verify_page = "https://data.eastmoney.com/bbsj/yjbb.html"
+
+    try:
+        rep_date, total_reported, _ = _detect_latest_financial_report_date()
+    except Exception as exc:
+        warnings.append(f"上市公司正式财报期探测失败: {exc}")
+        return
+
+    period_days = _report_period_days(rep_date)
+    period_label = _report_period_label(rep_date)
+
+    # 1) 全A按营业总收入排名前 320 家（剔除金融后保留前 250 家核心非金融实体龙头）
+    top_inc_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_DMSK_FN_INCOME",
+                "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,INDUSTRY_NAME,TOTAL_OPERATE_INCOME,TOI_RATIO,OPERATE_COST,PARENT_NETPROFIT,PARENT_NETPROFIT_RATIO,DEDUCT_PARENT_NETPROFIT,DPN_RATIO",
+                "filter": f"(REPORT_DATE='{rep_date}')",
+                "pageNumber": "1",
+                "pageSize": "320",
+                "sortColumns": "TOTAL_OPERATE_INCOME",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        inc_data = http_get_json(top_inc_url, timeout=18, retries=2)
+        raw_inc_rows = ((inc_data if isinstance(inc_data, dict) else {}).get("result") or {}).get("data") or []
+    except Exception as exc:
+        warnings.append(f"上市公司利润表(RPT_DMSK_FN_INCOME)抓取失败: {exc}")
+        return
+
+    nonfin_rows = [
+        r for r in raw_inc_rows
+        if str(r.get("SECURITY_CODE") or "").strip()
+        and not _is_financial_industry(str(r.get("INDUSTRY_NAME") or ""))
+    ][:250]
+    income_map: dict[str, dict] = {
+        str(r.get("SECURITY_CODE") or "").strip(): r
+        for r in raw_inc_rows
+        if str(r.get("SECURITY_CODE") or "").strip()
+    }
+
+    # 2) 并行拉取中证指数官方权重 + 创业板ETF(159915)持仓，实现核心指数基本面穿透
+    index_weights: dict[str, tuple[str, str, list[tuple[str, str, float]], str]] = {}
+    if sp_div50_holdings:
+        index_weights["sp_div50"] = (
+            "南方标普红利50",
+            "https://fundf10.eastmoney.com/ccmx_515450.html",
+            sp_div50_holdings,
+            "https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code=515450&topline=60&year=&month=",
+        )
+
+    cs_specs = (
+        ("csi_a500", "中证A500", "000510", 35),
+        ("hs300", "沪深300", "000300", 35),
+        ("csi500", "中证500", "000905", 35),
+        ("star50", "科创50", "000688", 50),
+        ("div100", "红利低波100", "930955", 50),
+    )
+
+    def _load_etf_jjcc(prefix: str, label: str, etf_code: str, top_n: int = 40):
+        url = f"https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code={etf_code}&topline={max(top_n, 50)}&year=&month="
+        html_txt = http_get_text(url, headers={"Referer": "https://fundf10.eastmoney.com/"}, timeout=12, retries=2)
+        boxes = parse_eastmoney_jjcc_boxes(html_txt)
+        box = next((b for b in boxes if len(b[1]) >= 10), None)
+        if not box:
+            raise ValueError(f"{etf_code} 持仓解析为空")
+        return prefix, label, f"https://fundf10.eastmoney.com/ccmx_{etf_code}.html", box[1][:top_n], url
+
+    _CS_ETF_FALLBACK = {
+        "000510": ("csi_a500", "中证A500(512050穿透)", "512050", 35),
+        "000300": ("hs300", "沪深300(510300穿透)", "510300", 35),
+        "000905": ("csi500", "中证500(510500穿透)", "510500", 35),
+        "000688": ("star50", "科创50(588000穿透)", "588000", 50),
+        "930955": ("div100", "红利低波100(515100穿透)", "515100", 50),
+    }
+
+    def _load_cs_weight(spec: tuple[str, str, str, int]):
+        prefix, label, code, top_n = spec
+        try:
+            _, items, url = _fetch_csindex_close_weights(code, top_n=top_n)
+            page = f"https://www.csindex.com.cn/#/indices/family/detail?indexCode={code}"
+            return prefix, label, page, items, url
+        except Exception:
+            fb = _CS_ETF_FALLBACK.get(code)
+            if fb is not None:
+                return _load_etf_jjcc(*fb)
+            raise
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(_load_cs_weight, sp) for sp in cs_specs]
+        futs.append(pool.submit(_load_etf_jjcc, "chinext", "创业板指(159915穿透)", "159915", 35))
+        for fut in futs:
+            try:
+                prefix, label, page, items, url = fut.result()
+                if items:
+                    index_weights[prefix] = (label, page, items, url)
+            except Exception as exc:
+                LOGGER.info("指数成分股权重穿透跳过一项: %s", exc)
+
+    # 3) 汇总全部需要拉取资产负债表/现金流量表/补全利润表的代码，一次性分批拉取
+    nonfin_codes = [str(r.get("SECURITY_CODE") or "").strip() for r in nonfin_rows]
+    extra_codes: set[str] = set()
+    for _, _, items, _ in index_weights.values():
+        for c, _, _ in items:
+            extra_codes.add(c)
+    all_codes = sorted(set(nonfin_codes) | extra_codes)
+    missing_inc_codes = [c for c in all_codes if c not in income_map]
+
+    balance_map: dict[str, dict] = {}
+    cashflow_map: dict[str, dict] = {}
+    bal_api_url = ""
+    cf_api_url = ""
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_inc = (
+                pool.submit(
+                    _fetch_em_financial_rows_by_codes,
+                    "RPT_DMSK_FN_INCOME",
+                    "SECURITY_CODE,SECURITY_NAME_ABBR,INDUSTRY_NAME,TOTAL_OPERATE_INCOME,TOI_RATIO,OPERATE_COST,PARENT_NETPROFIT,PARENT_NETPROFIT_RATIO,DEDUCT_PARENT_NETPROFIT,DPN_RATIO",
+                    rep_date,
+                    missing_inc_codes,
+                    80,
+                )
+                if missing_inc_codes
+                else None
+            )
+            f_bal = pool.submit(
+                _fetch_em_financial_rows_by_codes,
+                "RPT_DMSK_FN_BALANCE",
+                "SECURITY_CODE,ACCOUNTS_RECE,ACCOUNTS_RECE_RATIO,ACCOUNTS_PAYABLE,ACCOUNTS_PAYABLE_RATIO",
+                rep_date,
+                all_codes,
+                80,
+            )
+            f_cf = pool.submit(
+                _fetch_em_financial_rows_by_codes,
+                "RPT_DMSK_FN_CASHFLOW",
+                "SECURITY_CODE,NETCASH_OPERATE,CONSTRUCT_LONG_ASSET",
+                rep_date,
+                all_codes,
+                80,
+            )
+            if f_inc is not None:
+                extra_inc, _ = f_inc.result()
+                income_map.update(extra_inc)
+            balance_map, bal_api_url = f_bal.result()
+            cashflow_map, cf_api_url = f_cf.result()
+    except Exception as exc:
+        warnings.append(f"上市公司资产负债表/现金流量表补采失败: {exc}")
+
+    # 4) 输出全A核心非金融龙头基本面与“防白条/真现金”指标组
+    stats = compute_nonfin_fundamental_stats(nonfin_rows, balance_map, cashflow_map, period_days=period_days)
+    if stats:
+        n_samp = stats["sample_count"]
+        base_src = f"上市公司正式财报 ({period_label} · 前{n_samp}家非金融龙头 / 全A {total_reported}家)"
+        ar_tril = stats["total_ar_trillion"]
+        ap_tril = stats["total_ap_trillion"]
+        fcf_yi = stats["fcf_total_yi"]
+
+        def _add_fund(mid: str, name: str, val: float | None, unit: str, fmt: str, api_u: str, formula: str, excerpt: str) -> None:
+            if val is None:
+                return
+            metrics[mid] = MetricPoint(
+                metric_id=mid,
+                category="fundamentals",
+                name=name,
+                value=val,
+                unit=unit,
+                formatted_value=fmt,
+                status="live",
+                evidence=SourceEvidence(
+                    source_name=base_src,
+                    source_url=verify_page,
+                    api_url=api_u or top_inc_url,
+                    as_of=rep_date,
+                    fetched_at=fetched,
+                    formula=formula,
+                    raw_excerpt=excerpt,
+                ),
+            )
+
+        _add_fund(
+            "corp_rev_yoy_med",
+            f"非金融龙头营收同比中位数 ({period_label})",
+            stats["rev_yoy_med"], "%", f"{stats['rev_yoy_med']:+.2f}%", top_inc_url,
+            f"剔除银行/保险/证券后的前{n_samp}大营收A股公司营业总收入同比增速(TOI_RATIO)中位数",
+            f"{period_label}: 营收中位={stats['rev_yoy_med']:+.2f}%, 正增长占比={stats['rev_pos_ratio']}%",
+        )
+        _add_fund(
+            "corp_np_yoy_med",
+            f"非金融龙头归母净利同比中位数 ({period_label})",
+            stats["np_yoy_med"], "%", f"{stats['np_yoy_med']:+.2f}%", top_inc_url,
+            f"前{n_samp}家非金融龙头归母净利润同比增速(PARENT_NETPROFIT_RATIO)中位数",
+            f"{period_label}: 归母净利中位={stats['np_yoy_med']:+.2f}%, 正增长占比={stats['np_pos_ratio']}%",
+        )
+        _add_fund(
+            "corp_dpn_yoy_med",
+            f"非金融龙头扣非净利同比中位数 ({period_label})",
+            stats["dpn_yoy_med"], "%", f"{stats['dpn_yoy_med']:+.2f}%", top_inc_url,
+            f"剔除非经常性损益后的扣非归母净利同比(DPN_RATIO)中位数（校验真实主业盈利，防补贴/投资收益粉饰）",
+            f"{period_label}: 扣非中位={stats['dpn_yoy_med']:+.2f}%, 正增长占比={stats['dpn_pos_ratio']}%",
+        )
+        _add_fund(
+            "corp_dpn_pos_ratio",
+            f"扣非净利正增长公司占比 ({period_label})",
+            stats["dpn_pos_ratio"], "%", f"{stats['dpn_pos_ratio']:.1f}%", top_inc_url,
+            f"前{n_samp}家非金融龙头中扣非归母净利同比 > 0% 的公司占比（真实盈利修复广度）",
+            f"{period_label}: 扣非正增长占比={stats['dpn_pos_ratio']:.1f}% (n={n_samp})",
+        )
+        _add_fund(
+            "corp_ocf_np_ratio",
+            f"非金融龙头整体净现比 OCF/NP ({period_label})",
+            stats["ocf_np_ratio"], "x", f"{stats['ocf_np_ratio']:.2f}x", cf_api_url,
+            "Σ经营活动现金流净额 / Σ归母净利润（≥1.0x 表示账面利润收回真现金；并附个股中位数校验）",
+            f"{period_label}: 整体净现比={stats['ocf_np_ratio']:.2f}x, 个股中位={stats['ocf_np_med']}x (匹配{stats['matched_cf_count']}家)",
+        )
+        _add_fund(
+            "corp_fcf_np_ratio",
+            f"非金融龙头自由现金流/净利 FCF/NP ({period_label})",
+            stats["fcf_np_ratio"], "x", f"{stats['fcf_np_ratio']:.2f}x", cf_api_url,
+            "Σ(经营现金流净额 − 购建长期资产支出CapEx) / Σ归母净利润（检验扣除内卷扩产后是否给股东留真钱）",
+            f"{period_label}: FCF/净利={stats['fcf_np_ratio']:.2f}x, 合计FCF={fcf_yi:,.1f}亿, 正FCF占比={stats['fcf_pos_ratio']}%",
+        )
+        _add_fund(
+            "corp_fcf_pos_ratio",
+            f"正自由现金流公司占比 ({period_label})",
+            stats["fcf_pos_ratio"], "%", f"{stats['fcf_pos_ratio']:.1f}%", cf_api_url,
+            "经营现金流减去资本开支后自由现金流 FCF > 0 的非金融龙头占比",
+            f"{period_label}: 正FCF公司占比={stats['fcf_pos_ratio']:.1f}% (匹配{stats['matched_cf_count']}家)",
+        )
+        _add_fund(
+            "corp_ar_yoy_med",
+            f"非金融龙头应收账款同比中位数 ({period_label})",
+            stats["ar_yoy_med"], "%", f"{stats['ar_yoy_med']:+.2f}%", bal_api_url,
+            "资产负债表应收账款同比增速(ACCOUNTS_RECE_RATIO)中位数（追踪产业链“白条”扩张速度）",
+            f"{period_label}: 应收同比中位={stats['ar_yoy_med']:+.2f}%, 应付同比中位={stats['ap_yoy_med']}%, 样本应收合计={ar_tril}万亿 / 应付合计={ap_tril}万亿",
+        )
+        _add_fund(
+            "corp_ar_rev_gap",
+            f"应收−营收增速剪刀差中位数 · 白条温度计 ({period_label})",
+            stats["ar_rev_gap_med"], "pct", f"{stats['ar_rev_gap_med']:+.2f} pct", bal_api_url,
+            "个股(应收账款同比 − 营收同比)中位数（正值越大说明越靠打白条/赊账撑营收，利润含金量越低）",
+            f"{period_label}: 应收−营收剪刀差={stats['ar_rev_gap_med']:+.2f}pct, 应收快于营收>3pct公司占{stats['ar_worse_ratio']}% (n={stats['matched_ar_count']})",
+        )
+        _add_fund(
+            "corp_dso_days",
+            f"非金融龙头应收账款周转天数 DSO ({period_label})",
+            stats["dso_days_med"], "天", f"{stats['dso_days_med']:.1f} 天", bal_api_url,
+            f"(期末应收账款 / 当期营业总收入) × {period_days}天 中位数（衡量下游回款速度）",
+            f"{period_label}({period_days}天口径): DSO中位={stats['dso_days_med']:.1f}天, 合计应收={ar_tril}万亿元",
+        )
+        _add_fund(
+            "corp_dpo_days",
+            f"非金融龙头应付账款周转天数 DPO ({period_label})",
+            stats["dpo_days_med"], "天", f"{stats['dpo_days_med']:.1f} 天", bal_api_url,
+            f"(期末应付账款 / 当期营业成本) × {period_days}天 中位数（衡量产业链向上游压款/账期拖长程度）",
+            f"{period_label}({period_days}天口径): DPO中位={stats['dpo_days_med']:.1f}天, 合计应付={ap_tril}万亿元",
+        )
+
+    # 5) 输出各核心进攻 & 红利指数的成分股穿透真实财报指标
+    for prefix, (label, page_url, constituents, wt_api_url) in index_weights.items():
+        ist = compute_index_constituent_fundamentals(constituents, income_map, balance_map, cashflow_map)
+        if not ist:
+            continue
+        src_desc = f"{label}前{ist['total_count']}重仓成分股穿透 · {period_label}正式财报"
+        cov_txt = f"匹配{ist['matched_count']}/{ist['total_count']}股(权重覆盖{ist['weight_coverage_pct']:.1f}%)"
+
+        if ist["dpn_yoy"] is not None:
+            metrics[f"{prefix}_dpn_yoy"] = MetricPoint(
+                metric_id=f"{prefix}_dpn_yoy",
+                category="fundamentals",
+                name=f"{label} 成分股扣非净利同比 ({period_label})",
+                value=ist["dpn_yoy"],
+                unit="%",
+                formatted_value=f"{ist['dpn_yoy']:+.2f}%",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name=src_desc,
+                    source_url=page_url,
+                    api_url=wt_api_url,
+                    as_of=rep_date,
+                    fetched_at=fetched,
+                    formula="成分股权重加权中位数扣非净利同比（抗单个低基数成分股极端扭曲）",
+                    raw_excerpt=f"{cov_txt} | 加权中位扣非同比={ist['dpn_yoy']:+.2f}%, 营收中位={ist['rev_yoy']}%, 正增长权重占{ist['dpn_pos_ratio']}%",
+                ),
+            )
+        if ist["ocf_np"] is not None:
+            metrics[f"{prefix}_ocf_np"] = MetricPoint(
+                metric_id=f"{prefix}_ocf_np",
+                category="fundamentals",
+                name=f"{label} 非金融成分净现比 OCF/NP ({period_label})",
+                value=ist["ocf_np"],
+                unit="x",
+                formatted_value=f"{ist['ocf_np']:.2f}x",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name=src_desc,
+                    source_url=page_url,
+                    api_url=cf_api_url or wt_api_url,
+                    as_of=rep_date,
+                    fetched_at=fetched,
+                    formula="指数非金融成分股 Σ经营现金流净额 / Σ归母净利润",
+                    raw_excerpt=f"{cov_txt} | 非金融样本{ist['nonfin_cf_count']}家, OCF/NP={ist['ocf_np']:.2f}x",
+                ),
+            )
+        if ist["fcf_np"] is not None:
+            metrics[f"{prefix}_fcf_np"] = MetricPoint(
+                metric_id=f"{prefix}_fcf_np",
+                category="fundamentals",
+                name=f"{label} 非金融成分自由现金流/净利 FCF/NP ({period_label})",
+                value=ist["fcf_np"],
+                unit="x",
+                formatted_value=f"{ist['fcf_np']:.2f}x",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name=src_desc,
+                    source_url=page_url,
+                    api_url=cf_api_url or wt_api_url,
+                    as_of=rep_date,
+                    fetched_at=fetched,
+                    formula="指数非金融成分股 Σ(经营现金流−CapEx) / Σ归母净利润",
+                    raw_excerpt=f"{cov_txt} | 非金融样本{ist['nonfin_cf_count']}家, FCF/NP={ist['fcf_np']:.2f}x",
+                ),
+            )
+        if ist["ar_gap"] is not None:
+            metrics[f"{prefix}_ar_gap"] = MetricPoint(
+                metric_id=f"{prefix}_ar_gap",
+                category="fundamentals",
+                name=f"{label} 非金融成分应收−营收剪刀差 ({period_label})",
+                value=ist["ar_gap"],
+                unit="pct",
+                formatted_value=f"{ist['ar_gap']:+.2f} pct",
+                status="live",
+                evidence=SourceEvidence(
+                    source_name=src_desc,
+                    source_url=page_url,
+                    api_url=bal_api_url or wt_api_url,
+                    as_of=rep_date,
+                    fetched_at=fetched,
+                    formula="指数非金融成分股(应收账款同比 − 营收同比)中位数（正值偏大提示白条风险）",
+                    raw_excerpt=f"{cov_txt} | 非金融应收样本{ist['nonfin_ar_count']}家, 剪刀差={ist['ar_gap']:+.2f}pct",
+                ),
+            )
+
+
 def collect_all_framework_data(
     config: dict,
     storage=None,
@@ -2836,7 +3558,7 @@ def collect_all_framework_data(
     dict[str, MetricPoint],
     list[str],
 ]:
-    """统一执行全框架六大维度 + 红利双雄 + 全进攻资产估值 + 港股狙击开关的实时数据采集。"""
+    """统一执行全框架六大维度 + 红利双雄 + 全进攻资产估值 + 正式财报基本面穿透 + 港股狙击开关的实时数据采集。"""
     metrics: dict[str, MetricPoint] = {}
     warnings: list[str] = []
 
@@ -2848,7 +3570,7 @@ def collect_all_framework_data(
     cn10y_by_date, danjuan_map, treasury_rows = collect_valuation_metrics(metrics, warnings)
 
     # 2b) 红利双雄(红利低波100/南方标普红利50)股息率 + 全进攻资产(A500/300/500/创业/科创/港股)历史估值分位
-    collect_dividend_and_offensive_metrics(metrics, cn10y_by_date, danjuan_map, storage, warnings)
+    sp_div50_holdings = collect_dividend_and_offensive_metrics(metrics, cn10y_by_date, danjuan_map, storage, warnings)
 
     # Market and industry totals must cover the same five sessions.
     turnover = collect_turnover(metrics, warnings)
@@ -2864,5 +3586,8 @@ def collect_all_framework_data(
 
     # 6) 宏观基本面、盈利修正与名义/实际 GDP 增速
     collect_earnings_and_macro_metrics(metrics, warnings)
+
+    # 7) 上市公司正式财报基本面与现金流/白条质量（全A非金融龙头 + 核心指数成分股穿透）
+    collect_corporate_fundamentals_metrics(metrics, sp_div50_holdings, warnings)
 
     return indices, etf_flows, top_industries, metrics, warnings

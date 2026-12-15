@@ -114,6 +114,110 @@ def _news(items: list) -> list[dict]:
     ]
 
 
+def _fundamentals_summary(report: FrameworkReport) -> dict:
+    """提炼全A非金融核心龙头正式财报基本面与指数穿透摘要，供前端“真实业绩与防白条体检”面板直出。"""
+    m = report.metrics
+
+    def _val(key: str) -> float | None:
+        pt = m.get(key)
+        return float(pt.value) if (pt and pt.available and pt.value is not None) else None
+
+    dpn_pt = m.get("corp_dpn_yoy_med") or m.get("corp_rev_yoy_med") or m.get("corp_ar_rev_gap")
+    as_of = dpn_pt.evidence.as_of if dpn_pt else ""
+    source_name = dpn_pt.evidence.source_name if dpn_pt else ""
+    source_url = dpn_pt.evidence.source_url if dpn_pt else "https://data.eastmoney.com/bbsj/yjbb.html"
+
+    rev_yoy = _val("corp_rev_yoy_med")
+    np_yoy = _val("corp_np_yoy_med")
+    dpn_yoy = _val("corp_dpn_yoy_med")
+    dpn_pos = _val("corp_dpn_pos_ratio")
+    ocf_np = _val("corp_ocf_np_ratio")
+    fcf_np = _val("corp_fcf_np_ratio")
+    fcf_pos = _val("corp_fcf_pos_ratio")
+    ar_yoy = _val("corp_ar_yoy_med")
+    ar_gap = _val("corp_ar_rev_gap")
+    dso = _val("corp_dso_days")
+    dpo = _val("corp_dpo_days")
+    gdp_nom = _val("gdp_nominal_yoy")
+    gdp_real = _val("gdp_real_yoy")
+    ar_vs_gdp = round(ar_yoy - gdp_real, 2) if (ar_yoy is not None and gdp_real is not None) else None
+
+    available = any(v is not None for v in (dpn_yoy, ocf_np, fcf_np, ar_gap))
+    if not available:
+        status_label, status_tone = "财报数据待采集", "neutral"
+        diagnosis = "尚未拉取到正式财报三表数据，当前进攻资产暂按宏观景气与 ROE 代理打分。"
+    elif (ar_gap is not None and ar_gap >= 3.0) or (fcf_np is not None and fcf_np < 0.45):
+        status_label = "警惕白条与FCF偏薄" if (ar_gap is not None and ar_gap >= 3.0) else "自由现金流兑现偏弱"
+        status_tone = "wait"
+        bits = []
+        if dpn_yoy is not None:
+            bits.append(f"非金融龙头扣非净利同比中位数 {dpn_yoy:+.2f}%（{dpn_pos:.1f}% 正增长）" if dpn_pos is not None else f"扣非净利同比 {dpn_yoy:+.2f}%")
+        if ar_gap is not None:
+            bits.append(f"应收账款同比 {ar_yoy:+.2f}% 快于营收 {ar_gap:+.2f} 个百分点（白条扩张）" if ar_yoy is not None else f"应收−营收剪刀差 {ar_gap:+.2f}pct")
+        if fcf_np is not None:
+            bits.append(f"扣除资本开支后 FCF/净利仅 {fcf_np:.2f}x（正FCF占 {fcf_pos:.1f}%）" if fcf_pos is not None else f"FCF/净利 {fcf_np:.2f}x")
+        diagnosis = "；".join(bits) + "。A股缺乏美股式做空纠偏机制，估值易被多头情绪推高，配置必须把真实扣非盈利与现金流质量放在估值之前。"
+    elif (dpn_yoy is not None and dpn_yoy >= 5.0) and (ocf_np is not None and ocf_np >= 1.0):
+        status_label, status_tone = "盈利与真现金健康", "ok"
+        diagnosis = f"非金融龙头扣非净利中位 {dpn_yoy:+.2f}%，净现比 {ocf_np:.2f}x" + (f"，FCF/净利 {fcf_np:.2f}x" if fcf_np is not None else "") + "，应收账款增速可控，具备业绩驱动底座。"
+    else:
+        status_label, status_tone = "盈利温和磨底", "neutral"
+        diagnosis = "企业盈利呈弱修复态势，宜优选成分股扣非正增长、净现比高且应收未失控的宽基核心。"
+
+    penetration = []
+    for prefix, code, name, kind in (
+        ("csi_a500", "000510", "中证A500", "主攻宽基"),
+        ("hs300", "000300", "沪深300", "核心宽基"),
+        ("csi500", "000905", "中证500", "中盘弹性"),
+        ("chinext", "399006", "创业板指", "成长弹性"),
+        ("star50", "000688", "科创50", "硬科技"),
+        ("div100", "930955", "红利低波100", "红利底仓"),
+        ("sp_div50", "515450", "南方标普红利50", "红利底仓"),
+    ):
+        row = {
+            "prefix": prefix,
+            "code": code,
+            "name": name,
+            "kind": kind,
+            "dpn_yoy": _val(f"{prefix}_dpn_yoy"),
+            "ocf_np": _val(f"{prefix}_ocf_np"),
+            "fcf_np": _val(f"{prefix}_fcf_np"),
+            "ar_gap": _val(f"{prefix}_ar_gap"),
+        }
+        if any(row[k] is not None for k in ("dpn_yoy", "ocf_np", "fcf_np", "ar_gap")):
+            penetration.append(row)
+
+    return {
+        "available": available,
+        "as_of": as_of,
+        "source_name": source_name,
+        "source_url": source_url,
+        "status_label": status_label,
+        "status_tone": status_tone,
+        "diagnosis": diagnosis,
+        "weights": {"earnings": 4.0, "valuation": 2.5, "liquidity": 2.0, "crowding": 1.5},
+        "market": {
+            "rev_yoy": rev_yoy,
+            "np_yoy": np_yoy,
+            "dpn_yoy": dpn_yoy,
+            "dpn_pos_ratio": dpn_pos,
+            "ocf_np": ocf_np,
+            "fcf_np": fcf_np,
+            "fcf_pos_ratio": fcf_pos,
+            "ar_yoy": ar_yoy,
+            "ar_rev_gap": ar_gap,
+            "dso_days": dso,
+            "dpo_days": dpo,
+            "gdp_real_yoy": gdp_real,
+            "gdp_nominal_yoy": gdp_nom,
+            "ar_vs_gdp_gap": ar_vs_gdp,
+            "ar_excerpt": m["corp_ar_yoy_med"].evidence.raw_excerpt if "corp_ar_yoy_med" in m else "",
+            "fcf_excerpt": m["corp_fcf_np_ratio"].evidence.raw_excerpt if "corp_fcf_np_ratio" in m else "",
+        },
+        "index_penetration": penetration,
+    }
+
+
 def build_site_payload(
     report: FrameworkReport,
     score_history: list[tuple[str, float, float, str]] | None = None,
@@ -142,6 +246,7 @@ def build_site_payload(
         "schema": SCHEMA_VERSION,
         "strategy_version": "3.0",
         "exit_ladder_stage": p.exit_ladder_stage,
+        "fundamentals": _fundamentals_summary(report),
         "dividend_cards": [asdict(card) for card in report.dividend_cards],
         "offensive_cards": [asdict(card) for card in report.offensive_cards],
         "generated_at": report.generated_at,
