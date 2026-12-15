@@ -27,7 +27,7 @@ function rotationDesk(view){
     const trims=rows.filter(row=>row.side==="trim");
     const action=summary?plan(summary,rows,macro):null;
     const title=outdated?"等市场数据更新":action?.title||
-      (macro.blocked?"先观察，等数据补齐":macro.caution?"暂缓新增权益":additions.length?"复核低估与低配":trims.length?"复核高估与超配":"本期先观察");
+      (macro.blocked?"组合试算暂缓":macro.caution?"暂缓新增权益":additions.length?"复核低估与低配":trims.length?"复核高估与超配":"本期先观察");
     const verdict=outdated?"仅展示历史读数，请查看更新记录。":[
       cheap.length?groupsText(cheap)+"的估值处于自身历史低位。":"暂无确认低估的风格。",
       rich.length?groupsText(rich)+"处于历史高位。":"",
@@ -46,8 +46,9 @@ function rotationDesk(view){
     const causes=macro.blocked&&macro.missing.length?"缺少 "+macro.missing.join("、")+"。暂停调整试算。":
       macro.veto.join("、")||(macro.limited?"资金初步企稳或盈利待确认，降低单次试算上限。":"仍须逐项核对价格与持仓。");
     top.replaceChildren(
-      h("div",{class:"dateline"},h("span",null,h("i",{class:"live-dot","aria-hidden":"true"}),h("strong",null,"A股与港股 · 低β框架 V3.1 业绩优先"),"　沪深300行情 ",marketDay||"待核对"),
+      h("div",{class:"dateline"},h("span",null,h("i",{class:"live-dot","aria-hidden":"true"}),h("strong",null,"A股与港股 · 低β框架 V3.1 业绩优先"),"　",h("time",null,"沪深300行情 ",marketDay||"待核对")),
         h("span",null,fmtTime(view.data.generated_at)," 生成 · 每天 20:30 启动更新")),
+      financialStrip(view),
       h("div",{class:"hero-grid"},h("div",{class:"lead"},
         h("span",{class:"flag"+(macro.caution?" caution":"")},summary?
           summary.due?"已到复盘日":`下次复盘 ${summary.next}`:"公开行情 · 默认每季复盘"),
@@ -55,8 +56,8 @@ function rotationDesk(view){
         action&&h("p",{class:"advice"},action.gap!=null&&h("b",null,"现金缺口 ",money(action.gap),"。"),
           action.pick&&h("b",null,`${action.pick.action}仓试算上限 ${money(action.pick.size)}。`),action.note),
         h("div",{class:"tools"},button(book?"更换本地文件":"导入本地持仓",()=>picker.click(),true),
-          h("a",{class:"desk-btn",href:"#fundamentals"},"看财报与防白条 ↓"),
-          h("a",{href:book?"#position":"#strategy"},book?"查看我的组合 ↓":"看 V3 评分 ↓")),error),
+          h("a",{class:"desk-btn",href:"#fundamentals"},"基本面明细 ↓"),
+          h("a",{href:book?"#position":"#strategy"},book?"查看我的组合 ↓":"权重与得分 ↓")),error),
         h("div",{class:"price-board"},h("div",{class:"between"},h("h3",null,"资金方向变了吗？"),h("small",null,"人民币 · 各组独立刻度")),
           flow("融资余额变化",macro.previous,macro.margin,"5日"),
           flow("宽基 ETF 份额变化估算",macro.priorFlow,macro.flow,"2周"),

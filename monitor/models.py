@@ -158,6 +158,7 @@ class DividendAssetScore:
     fcf_np_ratio: float | None = None  # 非金融成分自由现金流/净利 FCF/NP
     ar_rev_gap: float | None = None  # 非金融成分应收−营收剪刀差 (pct)
     cash_backing_note: str = ""  # 分红现金流兜底核验结论
+    score_parts: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -193,6 +194,7 @@ class OffensiveAssetScore:
     earnings_basis: str = ""  # 成分股穿透 / 全A非金融基线 / 宏观盈利代理
     earnings_quality_tag: str = ""  # 真业绩+真现金 / 盈利改善·留意白条 / 现金流偏弱·防博傻
     anti_bubble_flag: bool = False  # 高估且缺乏真业绩/真现金支撑警示
+    score_parts: dict = field(default_factory=dict)
 
 
 @dataclass

@@ -26,7 +26,7 @@ def validate(payload):
         raise ValueError("没有有效实时指标，保留上次发布")
     if not any(asset.get("valuation_date") for asset in payload.get("rotation", {}).get("assets", {}).values()):
         raise ValueError("五个指数估值均不可用，保留上次发布")
-    if payload.get("strategy_version") == "3.0":
+    if payload.get("strategy_version") in ("3.0", "3.1"):
         for key, codes in (("dividend_cards", {"930955", "515450"}),
                            ("offensive_cards", {"000510", "000300", "000905", "399006", "000688", "HSI", "HSTECH"})):
             cards = payload.get(key, [])

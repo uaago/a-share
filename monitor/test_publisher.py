@@ -1,6 +1,7 @@
 """单元测试：页面 JSON 序列化、站点文件写入、git 提交与推送（使用本地裸仓库，不联网）。"""
 
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -113,6 +114,31 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(payload)
 
+    def test_pages_checks_both_versions_of_asset_cards(self):
+        payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+        payload["offensive_cards"].pop()
+        for version in ("3.0", "3.1"):
+            payload["strategy_version"] = version
+            with self.assertRaisesRegex(ValueError, "offensive_cards"):
+                validate(payload)
+
+    def test_public_score_parts_reproduce_displayed_scores(self):
+        payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+        limits = payload["fundamentals"]["weights"]
+        self.assertEqual(limits, {"earnings": 4, "valuation": 2.5, "liquidity": 2, "crowding": 1.5})
+        fields = {"earnings": "earnings_score", "valuation": "valuation_score",
+                  "liquidity": "macro_liquidity_score", "crowding": "crowding_safety_score"}
+        for card in payload["offensive_cards"]:
+            for group, field in fields.items():
+                with self.subTest(code=card["code"], group=group):
+                    points = sum(row["points"] for row in card["score_parts"][group])
+                    self.assertAlmostEqual(max(0, min(limits[group], points)), card[field], delta=.005001)
+            total = sum(card[field] for field in fields.values())
+            self.assertAlmostEqual(total, card["total_buy_score"], delta=.050001)
+        for card in payload["dividend_cards"]:
+            if card["dividend_yield"] is not None:
+                self.assertAlmostEqual(sum(card["score_parts"].values()), card["score"], delta=.050001)
+
     def test_pages_restores_history_without_overwriting_existing_scores(self):
         snapshot = {"history": [{"date": "2026-11-26", "bottom": 4, "top": 5, "regime": "观察"}],
                     "etf_flows": [{"latest_date": "2026-11-26", "code": "159915",
@@ -133,9 +159,13 @@ class PublisherTests(unittest.TestCase):
         text = json.dumps(payload, allow_nan=False)  # NaN 必须已被清洗
         data = json.loads(text)
         self.assertEqual(data["schema"], 1)
-        self.assertEqual(data["strategy_version"], "3.0")
+        self.assertEqual(data["strategy_version"], "3.1")
         self.assertEqual([c["etf_code"] for c in data["dividend_cards"]], ["515100", "515450"])
         self.assertEqual(len(data["offensive_cards"]), 7)
+        # 没有财报时，应标明宏观代理计算方式，不能显示为成分股读数。
+        proxy = data["offensive_cards"][0]["score_parts"]["earnings"]
+        self.assertEqual([item["source"] for item in proxy], ["市场机会", "宏观", "指数"])
+        self.assertEqual([item["max"] for item in proxy], [2.5, .45, 1.05])
         self.assertEqual([t["value"] for t in data["cards"]["top"]["thresholds"]], [5.5, 6.5, 8.0])
         self.assertIn("exit_ladder_stage", data)
         self.assertEqual(len(data["cards"]["bottom"]["dimensions"]), 6)
@@ -155,9 +185,12 @@ class PublisherTests(unittest.TestCase):
             old.write_text("{}")
             files = write_site_files(site, payload, template_dir=TEMPLATE_DIR, archive=True, keep_archive_days=30)
             self.assertIn("data/latest.json", files)
+            html = (site / "index.html").read_text("utf-8")
             for asset in ("dashboard.css", "rotation.css", "rotation.js", "desk.js", "dashboard.js"):
                 self.assertIn(asset, files)
                 self.assertEqual((site / asset).read_text("utf-8"), (TEMPLATE_DIR / asset).read_text("utf-8"))
+                digest = hashlib.sha256((site / asset).read_text("utf-8").encode("utf-8")).hexdigest()[:12]
+                self.assertIn(f'"{asset}?v={digest}"', html)
             self.assertTrue((site / "index.html").exists() and (site / ".nojekyll").exists())
             self.assertTrue((site / "data" / "archive" / "2026-11-26.json").exists())
             self.assertFalse(old.exists())

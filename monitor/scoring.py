@@ -1,4 +1,4 @@
-"""《低β时代个人“无KPI·买低卖高”中国权益框架 V3.0》核心量化评分引擎。
+"""《低β时代个人“无KPI·买低卖高”中国权益框架 V3.1》核心量化评分引擎。
 
 核心升级（V2.1 -> V3.0）：
 1. 红利压舱石专属股息率引擎（红利低波100 & 南方标普红利50）：以股息率与“股息−10Y国债硬利差”为核心锚，
@@ -994,6 +994,7 @@ def score_dividend_assets(
                 pe_5y_pct=pe_5y_pct,
                 bias_ma250_pct=bias250,
                 score=total_sc,
+                score_parts={"yield": dy_sc, "spread": sp_sc, "crowding": crowd_sc},
                 light=light,
                 zone_label=zone,
                 suggested_action=action,
@@ -1007,6 +1008,69 @@ def score_dividend_assets(
             )
         )
     return cards
+
+
+# 页面与评分器共用各维度的分值上限，分项已经计入权重。
+BUY_LIMITS = {"earnings": 4.0, "valuation": 2.5, "liquidity": 2.0, "crowding": 1.5}
+
+
+def _points(rows):
+    # 保留 V3.1 的逐项累加顺序，避免边界读数因浮点求和方式不同而改变。
+    total = 0.0
+    for row in rows:
+        total += row["points"]
+    return total
+
+
+def _component(label, value, unit, points, maximum, rule, source=""):
+    return {"label": label, "value": value, "unit": unit, "points": points,
+            "max": maximum, "rule": rule, "source": source}
+
+
+def _earnings_parts(dpn, ocf, fcf, gap, roe, b6, gdp, sources):
+    """同一组分档既用于打分，也用于生成可核对的命中条件。"""
+    rows = []
+
+    def tier(label, value, unit, levels, otherwise, default, source, *, lower_better=False):
+        points = otherwise
+        sign = "≤" if lower_better else "≥"
+        last = ">" if lower_better else "<"
+        rule = f"{last} {levels[-1][0]:g}{unit}"
+        if value is None:
+            rule = "缺数，按模型默认分"
+            points = default
+        else:
+            for i, (limit, score) in enumerate(levels):
+                if (value <= limit if lower_better else value >= limit):
+                    rule = f"{sign} {limit:g}{unit}"
+                    if i:
+                        previous = levels[i - 1][0]
+                        rule = (f"{previous:g} < 读数 ≤ {limit:g}{unit}" if lower_better
+                                else f"{limit:g} ≤ 读数 < {previous:g}{unit}")
+                    points = score
+                    break
+        rows.append(_component(label, value, unit, points, levels[0][1], rule, source))
+
+    filings = any(v is not None for v in (dpn, ocf, fcf, gap))
+    if filings:
+        tier("扣非净利同比", dpn, "%", [(15, 1.30), (8, 1.05), (3, .75), (0, .45), (-5, .20)],
+             0, .45, sources[0])
+        tier("经营现金流 / 净利", ocf, "倍", [(1.2, .65), (1, .45), (.8, .25), (.5, .10)],
+             0, .25, sources[1])
+        tier("自由现金流 / 净利", fcf, "倍", [(.55, .60), (.35, .42), (.15, .22), (0, .08)],
+             -.20, .20, sources[2])
+        tier("应收与营收增速差", gap, "个百分点", [(0, .45), (2, .25), (3.5, 0), (5, -.30)],
+             -.65, 0, sources[3], lower_better=True)
+        tier("净资产收益率 ROE", roe, "%", [(13, .50), (10, .38), (8, .25), (5, .12)], 0, .32, "指数")
+    b6_max = .35 if filings else 2.50
+    rows.append(_component("市场盈利 B6", b6, "分", b6 / 2 * b6_max, b6_max,
+                           f"B6 ÷ 2 × {b6_max:g}", "市场机会"))
+    if filings:
+        tier("名义 GDP 同比", gdp, "%", [(6, .15), (5, .08), (4.8, 0)], -.08, 0, "宏观")
+    else:
+        tier("名义 GDP 同比", gdp, "%", [(6.5, .45), (5.2, .25), (4.8, 0)], -.20, 0, "宏观")
+        tier("净资产收益率 ROE", roe, "%", [(13, 1.05), (10, .70), (8, .45)], .15, .55, "指数")
+    return rows
 
 
 def score_offensive_assets(
@@ -1223,102 +1287,9 @@ def score_offensive_assets(
 
         # ── ① 真实业绩与现金流质量 (0–4.0 分，40% #1 核心权重！) ─────────
         has_real_filings = any(v is not None for v in (dpn_yoy, ocf_np, fcf_np, ar_gap))
-        if has_real_filings:
-            earn_sc = 0.0
-            # (a) 扣非归母净利同比增速 (0 ~ 1.30)
-            if dpn_yoy is not None:
-                if dpn_yoy >= 15.0:
-                    earn_sc += 1.30
-                elif dpn_yoy >= 8.0:
-                    earn_sc += 1.05
-                elif dpn_yoy >= 3.0:
-                    earn_sc += 0.75
-                elif dpn_yoy >= 0.0:
-                    earn_sc += 0.45
-                elif dpn_yoy >= -5.0:
-                    earn_sc += 0.20
-            else:
-                earn_sc += 0.45
-            # (b) 经营现金流净现比 OCF/NP (0 ~ 0.65)
-            if ocf_np is not None:
-                if ocf_np >= 1.20:
-                    earn_sc += 0.65
-                elif ocf_np >= 1.00:
-                    earn_sc += 0.45
-                elif ocf_np >= 0.80:
-                    earn_sc += 0.25
-                elif ocf_np >= 0.50:
-                    earn_sc += 0.10
-            else:
-                earn_sc += 0.25
-            # (c) 自由现金流/净利 FCF/NP (-0.20 ~ +0.60，检验扣除扩产内卷后是否留真钱)
-            if fcf_np is not None:
-                if fcf_np >= 0.55:
-                    earn_sc += 0.60
-                elif fcf_np >= 0.35:
-                    earn_sc += 0.42
-                elif fcf_np >= 0.15:
-                    earn_sc += 0.22
-                elif fcf_np >= 0.0:
-                    earn_sc += 0.08
-                else:
-                    earn_sc -= 0.20
-            else:
-                earn_sc += 0.20
-            # (d) 白条健康度：应收−营收剪刀差 (-0.65 ~ +0.45，严罚靠赊账撑账面利润)
-            if ar_gap is not None:
-                if ar_gap <= 0.0:
-                    earn_sc += 0.45
-                elif ar_gap <= 2.0:
-                    earn_sc += 0.25
-                elif ar_gap <= 3.5:
-                    earn_sc += 0.0
-                elif ar_gap <= 5.0:
-                    earn_sc -= 0.30
-                else:
-                    earn_sc -= 0.65
-            # (e) ROE 盈利质量 + 宏观景气 (0 ~ 1.00)
-            if roe is not None:
-                if roe >= 13.0:
-                    earn_sc += 0.50
-                elif roe >= 10.0:
-                    earn_sc += 0.38
-                elif roe >= 8.0:
-                    earn_sc += 0.25
-                elif roe >= 5.0:
-                    earn_sc += 0.12
-            else:
-                earn_sc += 0.32
-            earn_sc += (b6_sc / 2.0) * 0.35
-            if nom_gdp is not None:
-                if nom_gdp >= 6.0:
-                    earn_sc += 0.15
-                elif nom_gdp >= 5.0:
-                    earn_sc += 0.08
-                elif nom_gdp < 4.8:
-                    earn_sc -= 0.08
-        else:
-            # 未传入季报明细时的平滑兼容口径（保持 0–4.0 满分比例）
-            earn_sc = (b6_sc / 2.0) * 2.50
-            if nom_gdp is not None:
-                if nom_gdp >= 6.5:
-                    earn_sc += 0.45
-                elif nom_gdp >= 5.2:
-                    earn_sc += 0.25
-                elif nom_gdp < 4.8:
-                    earn_sc -= 0.20
-            if roe is not None:
-                if roe >= 13.0:
-                    earn_sc += 1.05
-                elif roe >= 10.0:
-                    earn_sc += 0.70
-                elif roe >= 8.0:
-                    earn_sc += 0.45
-                else:
-                    earn_sc += 0.15
-            else:
-                earn_sc += 0.55
-        earn_sc = round(max(0.0, min(4.0, earn_sc)), 2)
+        sources = ["成分股" if v is not None else "非金融样本" for v in (idx_dpn, idx_ocf, idx_fcf, idx_ar)]
+        earnings = _earnings_parts(dpn_yoy, ocf_np, fcf_np, ar_gap, roe, b6_sc, nom_gdp, sources)
+        earn_sc = round(max(0.0, min(BUY_LIMITS["earnings"], _points(earnings))), 2)
 
         # 生成一目了然的业绩与现金流质量标签
         severe_ar = ar_gap is not None and ar_gap >= 5.0
@@ -1358,21 +1329,26 @@ def score_offensive_assets(
         else:
             eff_pct = None
 
-        if eff_pct is None:
-            val_sc = 0.75
-        elif eff_pct <= 15.0:
-            val_sc = 1.95
-        elif eff_pct <= 30.0:
-            val_sc = 1.60
-        elif eff_pct <= 45.0:
-            val_sc = 1.25
-        elif eff_pct <= 60.0:
-            val_sc = 0.80
-        elif eff_pct <= 75.0:
-            val_sc = 0.45
+        if pe_pct is not None and pb_pct is not None:
+            pe_weight = 30 if diverge_flag else 60
+            blend = f"PE {pe_pct:g} × {pe_weight}% + PB {pb_pct:g} × {100-pe_weight}%"
+        elif sp["code"] == "000510" and pe_pct is not None and hs300_blend_pct is not None:
+            blend = f"A500 PE {pe_pct:g} × 65% + 沪深300综合分位 {hs300_blend_pct:.2f} × 35%"
         else:
-            val_sc = 0.05
-
+            blend = "仅 PE" if pe_pct is not None else "仅 PB" if pb_pct is not None else "缺数，按模型默认分"
+        val_sc, band = .75, ""
+        if eff_pct is not None:
+            lower = None
+            for upper, points in ((15, 1.95), (30, 1.60), (45, 1.25), (60, .80), (75, .45)):
+                if eff_pct <= upper:
+                    val_sc = points
+                    band = f"分位 ≤ {upper}" if lower is None else f"{lower} < 分位 ≤ {upper}"
+                    break
+                lower = upper
+            else:
+                val_sc, band = .05, "分位 > 75"
+        valuation = [_component("综合估值分位", eff_pct, "", val_sc, 1.95, band, blend)]
+        prior = val_sc
         if erp is not None and sp["region"] in ("A_CORE", "HK"):
             if erp >= 6.5:
                 val_sc += 0.35
@@ -1386,6 +1362,12 @@ def score_offensive_assets(
             elif erp < 1.0:
                 val_sc -= 0.20
 
+        large_cap = sp["region"] in ("A_CORE", "HK")
+        valuation.append(_component("股债利差 ERP", erp, "%", round(val_sc - prior, 4),
+                                    .35 if large_cap else .22,
+                                    "≥ 6.5% 加 0.35，≥ 5.5% 加 0.20，< 4% 扣 0.20" if large_cap
+                                    else "≥ 3% 加 0.22，< 1% 扣 0.20"))
+        prior = val_sc
         if bias250 is not None:
             if bias250 <= -10.0:
                 val_sc += 0.25
@@ -1395,50 +1377,47 @@ def score_offensive_assets(
                 val_sc -= 0.45
             elif bias250 >= 25.0:
                 val_sc -= 0.25
-        val_sc = round(max(0.0, min(2.5, val_sc)), 2)
+        valuation.append(_component("距 250 日均线", bias250, "%", round(val_sc - prior, 4), .25,
+                                    "≤ −10% 加 0.25，≤ 0% 加 0.15，≥ 40% 扣 0.45，≥ 25% 扣 0.25"))
+        val_sc = round(max(0.0, min(BUY_LIMITS["valuation"], val_sc)), 2)
 
-        # ── ③ 宏观政策与内外流动性 (0–2.0 分，20%) ──────────────────────
+        # ③ 每项都保留当期输入和实际贡献，境内政策部分最多计 1.2 分。
         if sp["region"] == "HK":
-            liq_sc = (b5_sc / 2.0) * 0.90
-            if hibor_1m is not None:
-                if hibor_1m <= 3.5:
-                    liq_sc += 0.35
-                elif hibor_1m <= 4.5:
-                    liq_sc += 0.20
-            if sb20 is not None:
-                if sb20 >= 300.0:
-                    liq_sc += 0.45
-                elif sb20 > 0.0:
-                    liq_sc += 0.25
-            if ah_idx is not None:
-                if ah_idx >= 145.0:
-                    liq_sc += 0.30
-                elif ah_idx >= 135.0:
-                    liq_sc += 0.15
+            liquidity = [
+                _component("宏观流动性 B5", b5_sc, "分", b5_sc / 2 * .90, .90, "B5 ÷ 2 × 0.9"),
+                _component("月度 HIBOR", hibor_1m, "%", 0 if hibor_1m is None else
+                           .35 if hibor_1m <= 3.5 else .20 if hibor_1m <= 4.5 else 0, .35, "≤ 3.5% 加 0.35，≤ 4.5% 加 0.20"),
+                _component("南向资金 20 日", sb20, "亿港元", 0 if sb20 is None else
+                           .45 if sb20 >= 300 else .25 if sb20 > 0 else 0, .45, "≥ 300 亿加 0.45，其余净流入加 0.25"),
+                _component("AH 溢价指数", ah_idx, "点", 0 if ah_idx is None else
+                           .30 if ah_idx >= 145 else .15 if ah_idx >= 135 else 0, .30, "≥ 145 加 0.30，≥ 135 加 0.15"),
+            ]
         else:
-            dom_policy = (b3_sc / 2.0) * 0.65
-            if lpr1 is not None and lpr1 <= 3.2:
-                dom_policy += 0.20
-            if shibor is not None and shibor <= 1.8:
-                dom_policy += 0.15
-            if scissors is not None:
-                if scissors >= -1.0:
-                    dom_policy += 0.20
-                elif scissors >= -3.5:
-                    dom_policy += 0.08
-            if loan_acc is not None:
-                if loan_acc >= 0.0:
-                    dom_policy += 0.12
-                elif loan_acc <= -15.0:
-                    dom_policy -= 0.08
-            liq_sc = min(1.20, max(0.0, dom_policy)) + (b5_sc / 2.0) * 0.80
-        liq_sc = round(max(0.0, min(2.0, liq_sc)), 2)
+            liquidity = [
+                _component("宽基 ETF 申赎 B3", b3_sc, "分", b3_sc / 2 * .65, .65, "B3 ÷ 2 × 0.65"),
+                _component("一年期 LPR", lpr1, "%", .20 if lpr1 is not None and lpr1 <= 3.2 else 0, .20, "≤ 3.2%"),
+                _component("隔夜 SHIBOR", shibor, "%", .15 if shibor is not None and shibor <= 1.8 else 0, .15, "≤ 1.8%"),
+                _component("M1 与 M2 增速差", scissors, "个百分点", 0 if scissors is None else
+                           .20 if scissors >= -1 else .08 if scissors >= -3.5 else 0, .20, "≥ −1 加 0.20，≥ −3.5 加 0.08"),
+                _component("新增贷款累计同比", loan_acc, "%", 0 if loan_acc is None else
+                           .12 if loan_acc >= 0 else -.08 if loan_acc <= -15 else 0, .12, "≥ 0 加分，≤ −15% 扣分"),
+            ]
+            dom_policy = _points(liquidity)
+            capped = min(1.20, max(0.0, dom_policy))
+            if capped != dom_policy:
+                liquidity.append(_component("境内政策限幅", dom_policy, "分", capped - dom_policy, None, "前五项合计限定在 0 至 1.2 分"))
+            liquidity.append(_component("宏观流动性 B5", b5_sc, "分", b5_sc / 2 * .80, .80, "B5 ÷ 2 × 0.8"))
+        liq_sc = round(max(0.0, min(BUY_LIMITS["liquidity"], _points(liquidity))), 2)
 
-        # ── ④ 情绪出清与低拥挤安全边际 (0–1.5 分，15%) ──────────────────
-        crowd_sc = (b4_sc / 2.0) * 0.75 + (b2_sc / 2.0) * 0.75
-        if sp["region"] == "A_TECH" and tmt_5d is not None and tmt_5d >= 36.0:
-            crowd_sc -= 0.25
-        crowd_sc = round(max(0.0, min(1.5, crowd_sc)), 2)
+        # ④ 情绪与拥挤
+        crowding = [
+            _component("交易情绪 B4", b4_sc, "分", b4_sc / 2 * .75, .75, "B4 ÷ 2 × 0.75"),
+            _component("成交分散度 B2", b2_sc, "分", b2_sc / 2 * .75, .75, "B2 ÷ 2 × 0.75"),
+        ]
+        if sp["region"] == "A_TECH":
+            crowding.append(_component("泛科技成交占比", tmt_5d, "%", -.25 if tmt_5d is not None and tmt_5d >= 36 else 0,
+                                       0, "≥ 36% 扣 0.25 分"))
+        crowd_sc = round(max(0.0, min(BUY_LIMITS["crowding"], _points(crowding))), 2)
 
         buy_total = round(val_sc + earn_sc + liq_sc + crowd_sc, 1)
 
@@ -1589,6 +1568,11 @@ def score_offensive_assets(
                 earnings_basis=earnings_basis,
                 earnings_quality_tag=quality_tag,
                 anti_bubble_flag=anti_bubble_flag,
+                score_parts={
+                    "earnings": earnings, "valuation": valuation, "liquidity": liquidity, "crowding": crowding,
+                    "exit": {"valuation": val_exit, "bias": bias_exit, "market": mkt_top_exit,
+                             "trend": trend_exit, "fundamentals": bubble_exit, "resonance": top_card.resonance_triggered},
+                },
             )
         )
     return cards

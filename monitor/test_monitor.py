@@ -722,6 +722,18 @@ class FrameworkMonitorTests(unittest.TestCase):
         self.assertTrue(c500.anti_bubble_flag)
         self.assertEqual(c500.light, "red")
         self.assertIn("防情绪博傻", c500.stage_label)
+        a_parts = a500.score_parts["earnings"]
+        self.assertEqual((a_parts[0]["source"], a_parts[0]["value"], a_parts[0]["points"]),
+                         ("成分股", 14.0, 1.05))
+        self.assertEqual(sum(row["max"] for row in a_parts), 4.0)
+        self.assertIsNone(a_parts[4]["value"])
+        self.assertEqual(a_parts[4]["points"], .32)
+        self.assertIn("默认分", a_parts[4]["rule"])
+        self.assertEqual([r["points"] for r in c500.score_parts["earnings"][2:4]], [-.20, -.65])
+        self.assertEqual(c500.score_parts["exit"]["fundamentals"], 2.2)
+        hsi = next(c for c in report.offensive_cards if c.code == "HSI")
+        self.assertEqual(hsi.score_parts["earnings"][0]["source"], "非金融样本")
+        self.assertEqual(hsi.score_parts["earnings"][0]["value"], 4.1)
         self.assertEqual(len(report.paradigm_checks), 5)
 
 

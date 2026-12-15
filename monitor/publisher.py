@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from dataclasses import asdict
 from datetime import datetime, timedelta
 import json
@@ -18,6 +19,7 @@ import subprocess
 import tempfile
 
 from .mailer import CATEGORY_LABELS
+from .scoring import BUY_LIMITS
 from .models import LOCAL_TZ, DimensionScore, FrameworkReport, MetricPoint, ScorecardResult
 
 LOGGER = logging.getLogger(__name__)
@@ -195,7 +197,7 @@ def _fundamentals_summary(report: FrameworkReport) -> dict:
         "status_label": status_label,
         "status_tone": status_tone,
         "diagnosis": diagnosis,
-        "weights": {"earnings": 4.0, "valuation": 2.5, "liquidity": 2.0, "crowding": 1.5},
+        "weights": BUY_LIMITS,
         "market": {
             "rev_yoy": rev_yoy,
             "np_yoy": np_yoy,
@@ -244,7 +246,7 @@ def build_site_payload(
 
     payload = {
         "schema": SCHEMA_VERSION,
-        "strategy_version": "3.0",
+        "strategy_version": "3.1",
         "exit_ladder_stage": p.exit_ladder_stage,
         "fundamentals": _fundamentals_summary(report),
         "dividend_cards": [asdict(card) for card in report.dividend_cards],
@@ -321,11 +323,19 @@ def write_site_files(
     template_dir = Path(template_dir)
     written: list[str] = []
 
-    for filename in ("index.html", "dashboard.css", "rotation.css", "rotation.js", "desk.js", "dashboard.js"):
+    # 脚本或样式更新时更换资源 URL，避免浏览器沿用旧版评分界面。
+    assets = ("dashboard.css", "rotation.css", "rotation.js", "desk.js", "dashboard.js")
+    versions = {}
+    for filename in (*assets, "index.html"):
         source = template_dir / filename
         if not source.is_file():
             raise PublishError(f"找不到页面模板: {source}")
         content = source.read_text(encoding="utf-8")
+        if filename == "index.html":
+            for name, digest in versions.items():
+                content = content.replace(f'"{name}"', f'"{name}?v={digest}"')
+        else:
+            versions[filename] = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
         destination = site_dir / filename
         if not destination.exists() or destination.read_text(encoding="utf-8") != content:
             _atomic_write(destination, content)

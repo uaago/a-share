@@ -127,128 +127,220 @@ function viewFor(data){
   return {data,metrics,checks,dimensions,get,eligible,missing,alerts,crowd,sector,risk,chance,blocked,stale};
 }
 
+const ratio=v=>isNum(v)?fx(v,2)+"×":"—";
+const contribution=v=>isNum(v)?sg(v,4).replace(/(\.\d{2}\d*?)0+$/,"$1"):"—";
+const buyFields=[
+  ["earnings","业绩与现金流","earnings_score"],
+  ["valuation","估值","valuation_score"],
+  ["liquidity","流动性","macro_liquidity_score"],
+  ["crowding","拥挤安全","crowding_safety_score"]
+];
+
+function financialStrip(view){
+  const f=view.data.fundamentals||{}, m=f.market||{};
+  const cell=(name,value)=>h("div",null,h("span",null,name),h("b",{class:"num"},value));
+  return h("div",{class:"financial-strip"},
+    h("div",{class:"strip-label"},h("a",{href:"#fundamentals"},"非金融龙头财报 ↘"),
+      h("small",null,f.as_of||"报告期待核")),
+    cell("扣非净利同比中位数",sg(m.dpn_yoy,2,"%")),
+    cell("经营现金流 / 净利",ratio(m.ocf_np)),
+    cell("自由现金流 / 净利",ratio(m.fcf_np)),
+    cell("应收与营收增速差",sg(m.ar_rev_gap,2," 个百分点")),
+    h("a",{class:"strip-link",href:"#strategy"},"评分权重 ↓"));
+}
+
 function fundamentalsPanel(view){
-  const {data,metrics}=view;
-  const f=data.fundamentals||{};
-  const m=f.market||{};
+  const {data,metrics,eligible}=view;
+  const f=data.fundamentals||{}, m=f.market||{};
   const section=h("section",{id:"fundamentals"},
-    h("div",{class:"head"},
-      h("h2",null,"上市公司真实业绩与现金流质量（防白条 · 抗博傻）"),
-      f.as_of&&h("span",{class:"small muted"},"正式财报期 ",f.as_of," · ",link("东方财富业绩报表 ↗",f.source_url))));
-  if(!f.available){
-    section.append(h("div",{class:"panel"},h("p",{class:"fine"},"当前快照暂未包含全A正式财报三表穿透数据，运行最新一次本地或云端采集后自动展示扣非净利、净现比、自由现金流与应收“白条”剪刀差。")));
-    return section;
+    h("div",{class:"head"},h("h2",null,"基本面 · 盈利、现金流与回款"),
+      h("a",{href:"#strategy"},"查看权重与得分 ↓")),
+    h("p",{class:"fine"},f.as_of?"报告期 "+f.as_of+"　":"",link(f.source_name||"财报数据源",f.source_url),
+      "。财报单独展示，缺少行业成交数据时仍可查看。"));
+  const definitions=[
+    ["盈利增长",[
+      ["营收同比中位数","rev_yoy","corp_rev_yoy_med","%"],
+      ["归母净利同比中位数","np_yoy","corp_np_yoy_med","%"],
+      ["扣非净利同比中位数","dpn_yoy","corp_dpn_yoy_med","%"],
+      ["扣非正增长占比","dpn_pos_ratio","corp_dpn_pos_ratio","%"]]],
+    ["现金流质量",[
+      ["经营现金流 / 净利","ocf_np","corp_ocf_np_ratio","×"],
+      ["自由现金流 / 净利","fcf_np","corp_fcf_np_ratio","×"],
+      ["自由现金流为正占比","fcf_pos_ratio","corp_fcf_pos_ratio","%"]]],
+    ["回款与账期",[
+      ["应收账款同比中位数","ar_yoy","corp_ar_yoy_med","%"],
+      ["应收与营收增速差","ar_rev_gap","corp_ar_rev_gap"," 个百分点"],
+      ["应收周转天数","dso_days","corp_dso_days"," 天"],
+      ["应付周转天数","dpo_days","corp_dpo_days"," 天"]]]
+  ];
+  function reading([name,key,id,unit]){
+    const value=m[key], metric=metrics[id];
+    const text=isNum(value)?fx(value,unit===" 天"?1:2)+unit:"待核对";
+    const caption=!isNum(value)?"缺数":!eligible.has(id)?"未计分":"";
+    return h("details",{class:"filing-reading"},
+      h("summary",null,h("span",null,name),h("b",{class:"num"},text),caption&&h("small",null,caption)),
+      h("div",{class:"fine"},metric?.formula||"本期缺少有效读数。",
+        metric&&h("p",null,metric.raw_excerpt,"　",link("核对来源 ↗",metric.source_url))));
   }
-
-  const tone=f.status_tone==="ok"?"ok":f.status_tone==="wait"?"wait":"";
-  const banner=h("div",{class:"fund-banner "+tone},
-    h("div",{class:"fund-banner-top"},
-      h("div",{class:"between",style:"gap:10px;flex-wrap:wrap"},
-        h("span",{class:"status "+tone},f.status_label||"财报体检"),
-        h("strong",null,"A股缺乏美股式做空纠偏，估值常过度反映多头情绪 —— 必须先验真业绩、再看便宜贵")),
-      h("span",{class:"small muted"},f.source_name||"")),
-    h("p",null,f.diagnosis||""),
-    h("div",{class:"fund-weights"},
-      h("span",null,"V3.1 进攻资产评分权重："),
-      h("span",{class:"weight-pill primary"},"① 真实业绩与现金流 4.0 分 (40%)"),
-      h("span",{class:"weight-pill"},"② 历史估值分位 2.5 分 (25%)"),
-      h("span",{class:"weight-pill"},"③ 政策与流动性 2.0 分 (20%)"),
-      h("span",{class:"weight-pill"},"④ 情绪拥挤安全 1.5 分 (15%)")));
-
-  // KPI 1: 扣非归母净利与盈利广度
-  const dpnGood=isNum(m.dpn_yoy)&&m.dpn_yoy>=5;
-  const dpnBad=isNum(m.dpn_yoy)&&m.dpn_yoy<0;
-  const profCap=Math.max(12,Math.abs(m.dpn_yoy||0),Math.abs(m.rev_yoy||0));
-  const kpiProfit=h("article",{class:"fund-kpi"+(dpnGood?" good-card":dpnBad?" warn-card":"")},
-    h("div",{class:"fund-kpi-head"},h("span",null,"真主业 · 扣非净利同比中位"),h("span",{class:"status "+(dpnGood?"ok":dpnBad?"wait":"")},"广度 "+fx(m.dpn_pos_ratio,1)+"%")),
-    h("div",{class:"fund-kpi-val "+(dpnGood?"good":dpnBad?"bad":"")},sg(m.dpn_yoy,2,"%")),
-    h("div",{class:"fund-dual-bars"},
-      h("div",{class:"fund-dual-row"},h("span",null,"扣非"),h("div",{class:"fund-bar"+(dpnBad?" hot":"")},h("i",{style:`width:${Math.max(0,Math.min(100,Math.max(0,m.dpn_yoy||0)/profCap*100))}%`})),h("strong",null,sg(m.dpn_yoy,1,"%"))),
-      h("div",{class:"fund-dual-row"},h("span",null,"广度"),h("div",{class:"fund-bar"},h("i",{style:`width:${Math.max(0,Math.min(100,m.dpn_pos_ratio||0))}%`})),h("strong",null,fx(m.dpn_pos_ratio,0)+"%"))),
-    h("div",{class:"fund-kpi-foot"},"营收中位 ",h("b",{class:"num"},sg(m.rev_yoy,2,"%"))," · 归母中位 ",h("b",{class:"num"},sg(m.np_yoy,2,"%")),"（剔除非经常性损益防粉饰）"));
-
-  // KPI 2: 净现比 OCF/NP vs 自由现金流 FCF/NP
-  const fcfWeak=isNum(m.fcf_np)&&m.fcf_np<0.45;
-  const kpiCash=h("article",{class:"fund-kpi"+(fcfWeak?" warn-card":" good-card")},
-    h("div",{class:"fund-kpi-head"},h("span",null,"真现金 · 净现比 vs 自由现金流"),h("span",{class:"status "+(fcfWeak?"gold":"ok")},"正FCF "+fx(m.fcf_pos_ratio,0)+"%")),
-    h("div",{class:"fund-kpi-dual"},
-      h("div",null,h("b",null,isNum(m.ocf_np)?fx(m.ocf_np,2)+"x":"—"),h("small",null,"净现比 OCF/NP")),
-      h("div",null,h("b",{style:fcfWeak?"color:var(--hot)":"color:var(--cold)"},isNum(m.fcf_np)?fx(m.fcf_np,2)+"x":"—"),h("small",null,"扣CapEx后 FCF/NP"))),
-    h("div",{class:"fund-dual-bars"},
-      h("div",{class:"fund-dual-row"},h("span",null,"OCF"),h("div",{class:"fund-bar"},h("i",{style:`width:${Math.max(0,Math.min(100,(m.ocf_np||0)/2*100))}%`})),h("strong",null,fx(m.ocf_np,2)+"x")),
-      h("div",{class:"fund-dual-row"},h("span",null,"FCF"),h("div",{class:"fund-bar"+(fcfWeak?" hot":"")},h("i",{style:`width:${Math.max(0,Math.min(100,Math.max(0,m.fcf_np||0)/2*100))}%`})),h("strong",null,fx(m.fcf_np,2)+"x"))),
-    h("div",{class:"fund-kpi-foot"},m.fcf_excerpt?m.fcf_excerpt.replace(/^[^:]+:\s*/,""):"检验扣除扩产内卷(CapEx)后，是否真正给股东留下现金。"));
-
-  // KPI 3: 白条剪刀差 (应收同比 vs 营收同比 & GDP)
-  const arWarn=isNum(m.ar_rev_gap)&&m.ar_rev_gap>=2.5;
-  const arMax=Math.max(12,Math.abs(m.ar_yoy||0),Math.abs(m.rev_yoy||0),Math.abs(m.gdp_real_yoy||0));
-  const kpiWhiteSlip=h("article",{class:"fund-kpi"+(arWarn?" warn-card":" good-card")},
-    h("div",{class:"fund-kpi-head"},h("span",null,"“白条”剪刀差 · 应收 − 营收"),h("span",{class:"status "+(arWarn?"wait":"ok")},arWarn?"警惕赊账扩张":"回款可控")),
-    h("div",{class:"fund-kpi-val "+(arWarn?"bad":"good")},sg(m.ar_rev_gap,2," pct")),
-    h("div",{class:"fund-dual-bars"},
-      h("div",{class:"fund-dual-row"},h("span",null,"应收"),h("div",{class:"fund-bar hot"},h("i",{style:`width:${Math.max(0,Math.min(100,Math.max(0,m.ar_yoy||0)/arMax*100))}%`})),h("strong",null,sg(m.ar_yoy,1,"%"))),
-      h("div",{class:"fund-dual-row"},h("span",null,"营收"),h("div",{class:"fund-bar"},h("i",{style:`width:${Math.max(0,Math.min(100,Math.max(0,m.rev_yoy||0)/arMax*100))}%`})),h("strong",null,sg(m.rev_yoy,1,"%")))),
-    h("div",{class:"fund-kpi-foot"},isNum(m.gdp_real_yoy)?`应收增速(${sg(m.ar_yoy,1,"%")}) 对比 实际GDP(${sg(m.gdp_real_yoy,1,"%")})，剪刀差越大说明越靠打白条撑营收。`:"应收账款增速持续高于营收时，需严防账面利润变坏账。"));
-
-  // KPI 4: DSO / DPO 产业链占款周期
-  const dayCap=Math.max(90,m.dso_days||0,m.dpo_days||0);
-  const kpiDays=h("article",{class:"fund-kpi"},
-    h("div",{class:"fund-kpi-head"},h("span",null,"产业链账期 · DSO vs DPO"),h("span",{class:"status"},"周转天数")),
-    h("div",{class:"fund-kpi-dual"},
-      h("div",null,h("b",null,isNum(m.dso_days)?fx(m.dso_days,1)+"天":"—"),h("small",null,"应收周转 DSO")),
-      h("div",null,h("b",{style:"color:var(--gold)"},isNum(m.dpo_days)?fx(m.dpo_days,1)+"天":"—"),h("small",null,"应付周转 DPO"))),
-    h("div",{class:"fund-dual-bars"},
-      h("div",{class:"fund-dual-row"},h("span",null,"DSO"),h("div",{class:"fund-bar"},h("i",{style:`width:${Math.min(100,(m.dso_days||0)/dayCap*100)}%`})),h("strong",null,fx(m.dso_days,0)+"天")),
-      h("div",{class:"fund-dual-row"},h("span",null,"DPO"),h("div",{class:"fund-bar hot"},h("i",{style:`width:${Math.min(100,(m.dpo_days||0)/dayCap*100)}%`})),h("strong",null,fx(m.dpo_days,0)+"天"))),
-    h("div",{class:"fund-kpi-foot"},m.ar_excerpt?m.ar_excerpt.replace(/^[^:]+:\s*/,""):"观察下游回款速度与向上游占款周期是否拉长。"));
-
-  section.append(banner,h("div",{class:"fund-kpi-grid"},kpiProfit,kpiCash,kpiWhiteSlip,kpiDays));
-
-  // Index-Level Fundamental Penetration Comparison Table
+  if(f.available || definitions.some(([,rows])=>rows.some(([,key])=>isNum(m[key])))){
+    section.append(h("div",{class:"filing-grid panel"},definitions.map(([name,items])=>
+      h("article",null,h("h3",null,name),items.map(reading)))),
+      h("p",{class:"fine"},"点选指标查看公式与原始读数。应收与营收增速差先按公司相减，再取中位数。自由现金流按经营现金流扣除资本开支计算。"));
+    if(f.diagnosis) section.append(h("details",{class:"fund-note"},
+      h("summary",null,"模型解读 · ",f.status_label),
+      h("p",{class:"fine"},f.diagnosis),
+      h("p",{class:"fine"},"同期实际 GDP 同比 ",sg(m.gdp_real_yoy,2,"%"),"，名义 GDP 同比 ",sg(m.gdp_nominal_yoy,2,"%"),"。")));
+  }else{
+    section.append(h("p",{class:"miss"},"本期缺少市场财报样本，请按各指数标注的实际来源核对评分。"));
+  }
   const pen=f.index_penetration||[];
   if(pen.length){
-    const judge=row=>{
-      const badAr=isNum(row.ar_gap)&&row.ar_gap>=5;
-      const badFcf=isNum(row.fcf_np)&&row.fcf_np<0;
-      const weakCash=isNum(row.ocf_np)&&row.ocf_np<0.8;
-      if(badFcf|| (badAr&&weakCash)) return h("span",{class:"status wait"},"⚠ 现金流偏弱 / 白条偏高");
-      if(badAr) return h("span",{class:"status gold"},"留意应收剪刀差");
-      if(isNum(row.dpn_yoy)&&row.dpn_yoy>=5&&isNum(row.ocf_np)&&row.ocf_np>=1.0&&(!isNum(row.fcf_np)||row.fcf_np>=0.35))
-        return h("span",{class:"status ok"},"真业绩 + 真现金优质");
-      if(isNum(row.fcf_np)&&row.fcf_np>=0.5) return h("span",{class:"status ok"},"自由现金流厚实");
-      if(isNum(row.dpn_yoy)&&row.dpn_yoy<0) return h("span",{class:"status gold"},"盈利承压 · 盯现金流");
-      return h("span",{class:"status"},"盈利温和 · 关注CapEx");
-    };
-    const numCls=(val,goodCond,badCond)=>"pen-num "+(val==null?"":goodCond?"good":badCond?"bad":"mid");
-    section.append(
-      h("div",{class:"panel fund-pen-wrap"},
-        h("div",{class:"head"},
-          h("h3",null,"核心指数成分股穿透体检（官方权重 × 正式财报三表）"),
-          h("span",{class:"small muted"},"剔除金融股口径测算净现比 / FCF / 白条剪刀差")),
-        h("div",{class:"scroll"},
-          h("table",{class:"fund-pen-table"},
-            h("thead",null,h("tr",null,
-              h("th",null,"指数与定位"),
-              h("th",{class:"r"},"扣非净利同比 (加权中位)"),
-              h("th",{class:"r"},"非金融净现比 OCF/NP"),
-              h("th",{class:"r"},"自由现金流 FCF/NP"),
-              h("th",{class:"r"},"白条剪刀差 (应收−营收)"),
-              h("th",null,"财报含金量速评"))),
-            h("tbody",null,pen.map(row=>h("tr",null,
-              h("td",null,h("div",{class:"pen-name"},row.name,h("span",{class:"pen-kind"+(row.code==="000510"?" core":"")},row.kind))),
-              h("td",{class:"r"},h("span",{class:numCls(row.dpn_yoy,row.dpn_yoy>=8,row.dpn_yoy<0)},sg(row.dpn_yoy,2,"%"))),
-              h("td",{class:"r"},h("span",{class:numCls(row.ocf_np,row.ocf_np>=1.1,row.ocf_np<0.8)},isNum(row.ocf_np)?fx(row.ocf_np,2)+"x":"—")),
-              h("td",{class:"r"},h("span",{class:numCls(row.fcf_np,row.fcf_np>=0.4,row.fcf_np<0.15)},isNum(row.fcf_np)?fx(row.fcf_np,2)+"x":"—")),
-              h("td",{class:"r"},h("span",{class:numCls(row.ar_gap,row.ar_gap<=2.0,row.ar_gap>=5.0)},sg(row.ar_gap,2," pct"))),
-              h("td",null,judge(row)))))))));
+    const labels=["扣非净利同比","经营现金流 / 净利","自由现金流 / 净利","应收与营收增速差"];
+    section.append(h("div",{class:"panel fund-pen-wrap"},
+      h("div",{class:"head"},h("h3",null,"各指数成分股财报对比"),
+        h("span",{class:"small muted"},"扣非增速用加权中位数，现金流与应收指标剔除金融股")),
+      h("table",{class:"fund-pen-table"},
+        h("thead",null,h("tr",null,h("th",null,"指数"),labels.map(label=>h("th",{class:"r"},label)))),
+        h("tbody",null,pen.map(row=>{
+          const values=[sg(row.dpn_yoy,2,"%"),ratio(row.ocf_np),ratio(row.fcf_np),sg(row.ar_gap,2," 个百分点")];
+          const target=data.dividend_cards?.some(c=>c.code===row.code)?"#dividends":"#score-breakdown";
+          return h("tr",null,h("th",{scope:"row"},h("a",{href:target,onclick:()=>{
+            if(target==="#score-breakdown") document.getElementById("score-asset")?.dispatchEvent(
+              new CustomEvent("choose",{detail:row.code}));
+          }},row.name," ↘")),
+            values.map((v,i)=>h("td",{class:"r","data-label":labels[i]},h("b",{class:"num"},v))));
+        }))),
+      h("p",{class:"fine"},"点指数名查看评分。恒生指数和恒生科技目前借用 A 股非金融样本作参考，未取得港股成分股三表。")));
   }
   return section;
+}
+
+function scoreExplorer(view,sources){
+  const {data}=view, cards=data.offensive_cards;
+  const limits=data.fundamentals?.weights;
+  const section=h("div",{class:"panel score-explorer"});
+  if(!cards?.length||!limits){
+    section.append(h("p",null,"此快照没有可核对的分项权重。"));
+    return section;
+  }
+  const selector=h("select",{id:"score-asset","aria-label":"查看指数评分明细"},
+    cards.map(c=>h("option",{value:c.code},c.name)));
+  const formula=h("div",{class:"score-formula","aria-live":"polite"});
+  const chooser=h("div",{class:"score-switch"});
+  const body=h("div",{class:"detail-body"});
+  const breakdown=h("div",{id:"score-breakdown"},
+    h("div",{class:"score-title"},h("label",{for:"score-asset"},"逐项算分　",selector),formula),chooser,body);
+  let group="earnings";
+
+  function comparison(c){
+    const values=buyFields.map(([key,label,field])=>
+      h("span",{class:"compare-factor"},h("small",null,label+" "+fx(limits[key]*10,0)+"%"),
+        h("b",{class:"num"},fx(c[field],2)),h("i",null,
+          h("i",{style:"width:"+Math.min(100,100*c[field]/limits[key])+"%"}))));
+    const pick=h("button",{class:"compare-row",type:"button","data-code":c.code,
+      "aria-controls":"score-breakdown",onclick:()=>choose(c.code,true)},
+      h("span",{class:"compare-name"},c.name,h("small",null,c.earnings_basis?.startsWith("全A")?"A 股样本代理":c.earnings_basis)),
+      values,
+      h("span",{class:"compare-total num"},h("small",null,"布局"),fx(c.total_buy_score)),
+      h("span",{class:"compare-exit num"},h("small",null,"撤退"),fx(c.exit_pressure)),
+      h("span",{class:"compare-arrow","aria-hidden":true},"↘"));
+    return pick;
+  }
+  const list=h("div",{class:"compare-list"},
+    h("div",{class:"compare-head"},h("span",null,"指数 / 财报口径"),
+      buyFields.map(([key,label])=>h("span",null,label,h("b",null,fx(limits[key]*10,0)+"%"))),
+      h("span",null,"布局 / 10"),h("span",null,"撤退 / 10")),
+    cards.map(comparison));
+
+  function choose(code,scroll=false){
+    if(!cards.some(c=>c.code===code)) return;
+    selector.value=code;
+    group="earnings";
+    showAsset();
+    if(scroll) breakdown.scrollIntoView({block:"start"});
+  }
+  selector.addEventListener("change",showAsset);
+  selector.addEventListener("choose",event=>choose(event.detail));
+
+  function showAsset(){
+    const c=cards.find(card=>card.code===selector.value)||cards[0];
+    for(const btn of list.querySelectorAll("button"))
+      btn.setAttribute("aria-pressed",String(btn.dataset.code===c.code));
+    const sum=buyFields.reduce((acc,[,,field])=>acc+c[field],0);
+    formula.replaceChildren(h("span",null,buyFields.map(([,,field])=>fx(c[field],2)).join(" + ")+" = "+fx(sum,2)),
+      h("b",null,"布局分 "+fx(c.total_buy_score)+" / 10"));
+    const tabs=[...buyFields,["exit","撤退压力","exit_pressure"]];
+    chooser.replaceChildren(...tabs.map(([key,label,field])=>h("button",{type:"button","data-group":key,
+      onclick:()=>{group=key;showDetail(c);}},
+      h("span",null,label,key!=="exit"?" "+fx(limits[key]*10,0)+"%":" · 独立"),
+      h("b",{class:"num"},fx(c[field],key==="exit"?1:2),h("small",null," / "+fx(limits[key]??10,1))))));
+    showDetail(c);
+  }
+  function showDetail(c){
+    for(const btn of chooser.querySelectorAll("button"))
+      btn.setAttribute("aria-pressed",String(btn.dataset.group===group));
+    const parts=c.score_parts?.[group];
+    const detail=h("div",{"aria-live":"polite"});
+    if(!parts){
+      detail.append(h("p",{class:"fine"},"当前快照仅提供维度得分，暂无逐项加减分。"));
+    }else if(group==="exit"){
+      const factors=[["valuation","估值过热"],["bias","偏离年线"],["market","市场风险分 × 2.5 / 12"],
+        ["trend","趋势转弱"],["fundamentals","基本面与价格背离"]];
+      detail.append(h("div",{class:"exit-parts"},factors.map(([key,label])=>
+        h("span",null,label,h("b",{class:"num"},sg(parts[key],3))))),
+        h("p",{class:"fine"},"五项相加，最高 10 分。市场三项共振时至少 8.5 分。本期",
+          parts.resonance?"触发":"未触发","共振。撤退压力不从布局分中扣除。"));
+    }else{
+      const subtitle={
+        earnings:"分项最高贡献合计 4 分。缺少指数财报时，使用表中标明的替代样本或模型默认分。",
+        valuation:"综合分位越低，基础分越高。再按股债利差和距年线的幅度调整，合计上限 2.5 分。",
+        liquidity:"港股单独考虑拆借、南向资金和 AH 溢价。A 股境内政策分最高 1.2 分，另加市场流动性分。",
+        crowding:"分散度与交易情绪各占 0.75 分。科技类指数另有集中度扣分。"
+      };
+      const table=h("div",{class:"part-table"},
+        h("div",{class:"part-head"},["评分项","本期读数","计分依据","实际贡献","上限"].map(t=>h("span",null,t))),
+        parts.map(row=>{
+          const absent=!isNum(row.value);
+          const val=absent?"缺数据":fx(row.value,2)+row.unit;
+          return h("div",{class:"part-line"},
+            h("span",{class:"part-name"},row.label,row.source&&h("small",null,row.source)),
+            h("span",{class:"part-value"+(absent?" miss":"")},val),
+            h("span",{class:"part-rule"},absent&&row.points===0?"缺数，未加减分":row.rule),
+            h("b",{class:"num part-score"+(row.points<0?" miss":"")},contribution(row.points)),
+            h("span",{class:"num part-max"},isNum(row.max)?fx(row.max,2):"—"));
+        }));
+      detail.append(h("p",{class:"fine"},subtitle[group]),table,
+        h("p",{class:"fine"},"每项按首个符合的条件计分。分项相加后，维度得分最低为 0，最高为该项满分，保留两位小数。四项得分已包含权重，合计保留一位小数。"));
+    }
+    body.replaceChildren(detail,
+      h("div",{class:"asset-foot"},h("span",null,h("b",null,c.name,"　"),c.stage_label),
+        c.earnings_quality_tag&&h("span",null,c.earnings_quality_tag),
+        h("span",null,"PE ",fx(c.pe,2)," 倍 · PB ",fx(c.pb,2)," 倍 · 距年线 ",sg(c.bias_ma250_pct,1,"%"))),
+      h("details",null,h("summary",null,"核对原始指标、日期及模型说明"),
+        h("p",{class:"fine"},c.rationale),h("p",{class:"fine"},c.action_plan),sources(c),
+        h("a",{class:"fine",href:"#macro-checks"},"查看 B2 至 B6 的评分依据 ↘")));
+  }
+  section.append(h("div",{class:"head"},h("h3",null,"进攻资产 · 逐项贡献"),
+    h("span",{class:"small muted"},"选择指数查看明细，分数已按权重折算")),list,breakdown);
+  showAsset();
+  return section;
+}
+
+function marketWeights(data){
+  const names={B1:"估值",B2:"成交分散度",B3:"ETF 申赎",B4:"交易情绪",B5:"流动性",B6:"业绩现金流",
+    T1:"拥挤",T2:"赎回压力",T3:"估值过热",T4:"资金压力",T5:"交易过热"};
+  return h("div",{class:"market-weights"},[["市场机会",data.cards.bottom],["撤退压力",data.cards.top]].map(([name,card])=>
+    h("div",null,h("div",{class:"market-columns"},h("b",null,name),h("span",null,"权重"),h("span",null,"得分 / 满分")),
+    card.dimensions.map(d=>h("a",{href:"#score-"+d.code},
+      h("span",null,d.code+"　"+names[d.code]),
+      h("span",{class:"num"},fx(d.max/card.max*100,1)+"%"),
+      h("b",{class:"num"},fx(d.score)+" / "+d.max))))));
 }
 
 function strategyPanel(view){
   const {data,metrics,eligible,missing,stale}=view;
   const section=h("section",{id:"strategy"},h("div",{class:"head"},
-    h("h2",null,"低β框架 · V3.1 业绩优先评分矩阵"),h("a",{href:"#macro-checks"},"看 11 项市场评分依据 ↘")));
+    h("h2",null,"评分模型 · 权重与得分"),h("a",{href:"#macro-checks"},"市场评分公式 ↘")));
   if(!data.dividend_cards || !data.offensive_cards){
     section.append(h("p",{class:"fine"},"这份历史快照未包含 V3 资产评分。"));
     return section;
@@ -284,67 +376,29 @@ function strategyPanel(view){
       available&&h("div",null,
         h("div",{class:"yield-spectrum","aria-hidden":"true"},h("span",{class:"yield-marker",style:`left:${dyPos}%`})),
         h("div",{class:"yield-scale"},h("span",null,"2.5%"),h("span",null,"3.5%拥挤"),h("span",null,"4.5%舒适"),h("span",null,"5.5%黄金"),h("span",null,"6.5%"))),
+      available&&h("div",{class:"div-split"},[
+        ["股息率 50%","yield",5],["利差 35%","spread",3.5],["年线偏离 15%","crowding",1.5]
+      ].map(([label,key,max])=>h("div",null,label,h("b",{class:"num"},fx(c.score_parts?.[key],2)+" / "+max)))),
+      available&&(!isNum(c.spread_vs_cn10y)||!isNum(c.bias_ma250_pct))&&h("p",{class:"fine"},
+        !isNum(c.spread_vs_cn10y)&&"利差缺失，默认 1.75 分。",!isNum(c.bias_ma250_pct)&&"年线偏离缺失，默认 0.90 分。"),
       c.cash_backing_note&&h("div",{class:"cash-badge "+(cashWarn?"warn":"ok")},h("b",null,"现金流分红兜底："),c.cash_backing_note),
       h("details",null,h("summary",null,"操作纪律、容量防线与来源"),
         h("p",{class:"fine"},h("b",null,"指令："),c.suggested_action),
         h("p",{class:"fine"},c.dy_basis,"。距年线 ",sg(c.bias_ma250_pct,1,"%"),"。"),
         h("p",{class:"fine"},c.capacity_warning),sources(c)));
   });
-  const rows=data.offensive_cards.map(c=>{
-    const ready=isNum(c.pe_pct)||isNum(c.pb_pct)||isNum(c.earnings_score);
-    const earnMax=4.0, valMax=2.5, liqMax=2.0, crdMax=1.5;
-    const earnTone=c.earnings_score>=2.6?"good":c.earnings_score>=1.8?"mid":"bad";
-    const stageTone=c.light==="green"?"ok":c.light==="red"?"wait":"gold";
-    const score=(value,tone)=>h("span",{class:"matrix-score "+tone},
-      h("b",{class:"num"},ready?fx(value):"—"),
-      h("i",{"aria-hidden":"true"},h("i",{style:"width:"+(ready?Math.min(100,value*10):0)+"%"})));
-    const pillar=(label,val,max,cls="")=>h("div",{class:"pillar-item "+cls},
-      h("div",{class:"between"},h("span",null,label),h("strong",null,fx(val,2)+"/"+max)),
-      h("div",{class:"pillar-track"},h("i",{style:`width:${Math.max(0,Math.min(100,val/max*100))}%`})));
-    return h("details",{class:"matrix-row"},
-      h("summary",{class:"matrix-grid"},
-        h("div",{class:"matrix-asset"},
-          h("div",{class:"matrix-asset-top"},h("b",null,c.name),h("span",{class:"tier-tag"+(c.code==="000510"?" a500":"")},c.code==="000510"?"主攻核心":c.asset_tier)),
-          c.earnings_quality_tag&&h("span",{class:"small muted"},c.earnings_quality_tag)),
-        h("span",{class:"earn-pill "+earnTone,title:"真实业绩与现金流得分 (满分4.0)"},fx(c.earnings_score,1)+"/4.0"),
-        score(c.total_buy_score,"buy"),
-        score(c.exit_pressure,"exit"),
-        h("span",{class:"matrix-stage"},
-          h("span",{class:"status "+stageTone},ready?c.stage_label:"待核对"),
-          c.anti_bubble_flag&&h("span",{class:"bubble-tag"},"防博傻"))),
-      h("div",{class:"matrix-detail"},
-        h("div",{class:"pillar-grid"},
-          pillar("① 真实业绩与现金流",c.earnings_score,earnMax,"first"),
-          pillar("② 历史估值安全边际",c.valuation_score,valMax,"val"),
-          pillar("③ 宏观政策与流动性",c.macro_liquidity_score,liqMax),
-          pillar("④ 情绪拥挤与筹码",c.crowding_safety_score,crdMax)),
-        (isNum(c.dpn_yoy)||isNum(c.ocf_np_ratio)||isNum(c.ar_rev_gap))&&h("div",{class:"fund-chips"},
-          c.earnings_basis&&h("span",{class:"fund-chip"},"财报口径：",h("b",null,c.earnings_basis)),
-          isNum(c.dpn_yoy)&&h("span",{class:"fund-chip"},"扣非同比 ",h("b",null,sg(c.dpn_yoy,2,"%"))),
-          isNum(c.ocf_np_ratio)&&h("span",{class:"fund-chip"},"净现比 ",h("b",null,fx(c.ocf_np_ratio,2)+"x")),
-          isNum(c.fcf_np_ratio)&&h("span",{class:"fund-chip"},"FCF/净利 ",h("b",null,fx(c.fcf_np_ratio,2)+"x")),
-          isNum(c.ar_rev_gap)&&h("span",{class:"fund-chip"},"白条剪刀差 ",h("b",null,sg(c.ar_rev_gap,2," pct")))),
-        h("p",{class:"fine"},c.rationale),
-        h("div",{class:"action-callout"+(c.light==="red"?" hot":"")},h("b",null,"无KPI操作指令："),c.action_plan),
-        sources(c)));
-  });
   const pending=stale||data.demo||missing.length>0;
   section.append(
+    scoreExplorer(view,sources),
+    h("h3",{class:"market-heading"},"市场评分 · 两张独立的 12 分卡"),
     h("div",{class:"meters"},meter("市场机会",data.cards.bottom,"cold"),meter("撤退压力",data.cards.top,"hot")),
     h("p",{class:"fine"},h("b",null,pending?"仅供核对 · ":data.regime.name+" · "),
       missing.length?"缺少"+missing.join("、")+"，暂停仓位试算。":data.exit_ladder_stage,
-      " 两张市场评分卡各 12 分，单项进攻资产满分 10 分（业绩现金流占 4.0 分首位）。"),
-    h("div",{class:"panel v3-panel"},
-      h("div",{class:"head",style:"margin-bottom:12px"},h("h3",null,"红利压舱石 · 股息率 + 现金流双核验"),h("span",{class:"small muted"},"红利低波100 & 南方标普红利50")),
-      h("div",{class:"yield-pair"},dividends),
-      h("div",{class:"matrix-head-note"},h("h3",null,"进攻资产多维打分矩阵（中证A500 主攻）"),h("span",{class:"small muted"},"点击任意一行展开 4 维柱状拆解、财报穿透与数据来源")),
-      h("div",{class:"matrix-grid small muted"},
-        h("span",null,"进攻指数"),
-        h("span",null,"业绩/4.0"),
-        h("span",null,"布局总分"),
-        h("span",{class:"col-exit"},"撤退压力"),
-        h("span",{class:"matrix-stage"},"模型档位与防博傻")),
-      rows),
+      " 点击下方评分项可查看规则和数据来源。"),
+    marketWeights(data),
+    h("div",{class:"panel v3-panel",id:"dividends"},
+      h("div",{class:"head",style:"margin-bottom:12px"},h("h3",null,"红利资产 · 评分权重"),h("span",{class:"small muted"},"现金流用于交叉核对，未单独计分")),
+      h("div",{class:"yield-pair"},dividends)),
     drawer("blueprint","四层仓位与港股观察",pending?"仅展示已有读数":"模型区间，独立于个人组合",
       h("p",{class:"fine"},data.regime.reason),
       !pending&&h("ul",{class:"fine"},data.position.layers.map(l=>h("li",null,l.name,"　",l.weight))),
@@ -703,17 +757,22 @@ function navigation(){
       else anchor.removeAttribute("aria-current");
     }
   }
+  function openParents(target){
+    for(let node=target;node;node=node.parentElement){
+      if(node.matches("details")) node.open=true;
+    }
+  }
   function reveal(){
     const target=document.getElementById(location.hash.slice(1));
     if(!target) return;
-    if(target.matches("details")) target.open=true;
+    openParents(target);
     target.scrollIntoView();
   }
   document.addEventListener("click",event=>{
     const anchor=event.target.closest("a");
     if(!anchor||!anchor.getAttribute("href")?.startsWith("#")) return;
     const panel=document.getElementById(anchor.hash.slice(1));
-    if(panel?.matches("details")) panel.open=true;
+    if(panel) openParents(panel);
   });
   window.addEventListener("hashchange",reveal);
   window.addEventListener("scroll",highlight,{passive:true});
