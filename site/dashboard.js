@@ -102,15 +102,73 @@ function viewFor(data){
   return {data,metrics,checks,dimensions,get,eligible,missing,alerts,crowd,sector,risk,chance,blocked,stale};
 }
 
-function riskTriggers(view){
-  const {crowd,sector,get,checks,risk,alerts}=view;
-  const names={[SECTOR]:sector+"成交占比",[TECH]:"泛科技合计占比",[BIAS]:"热门指数高于250日均价的幅度"};
-  const reasons=crowd.map(key=>`${names[key]} ${pct(get(key))}（警戒线 ${checks.crowd_limits[key]}%）`);
-  if(alerts.includes("risk_score")) reasons.push(`风险分 ${fx(risk)}，达到 6.5 分警戒线`);
-  if(alerts.includes("expensive")) reasons.push(`中证全指市盈率 ${fx(get("csi_all_pe"),2)} 倍，达到 20.2 倍警戒线`);
-  if(alerts.includes("margin")) reasons.push(`融资余额近20日减少 ${pct(Math.abs(get("margin_20d_chg_pct")))}，降幅达到 8%`);
-  if(alerts.includes("weak")) reasons.push("沪深300和中证全指都低于各自20日和60日均价");
-  return reasons;
+function strategyPanel(view){
+  const {data,metrics,eligible,missing,stale}=view;
+  const section=h("section",{id:"strategy"},h("div",{class:"head"},
+    h("h2",null,"低β框架 · V3 评分"),h("a",{href:"#macro-checks"},"看 11 项评分依据 ↘")));
+  if(!data.dividend_cards || !data.offensive_cards){
+    section.append(h("p",{class:"fine"},"这份历史快照未包含 V3 资产评分。"));
+    return section;
+  }
+  function meter(title,card,tone){
+    const width=v=>Math.max(0,Math.min(v/card.max*100,100))+"%";
+    return h("a",{class:"meter",href:"#macro-checks",style:"--tone:var(--"+tone+")"},
+      h("div",{class:"between"},title,h("strong",{class:"num"},fx(card.total),h("small",null," / "+card.max))),
+      h("div",{class:"track","aria-hidden":"true"},h("b",{style:"width:"+width(card.total)}),
+        card.thresholds.map(t=>h("i",{style:"left:"+width(t.value)}))),
+      h("div",{class:"small muted"},card.thresholds.map(t=>fx(t.value)+" "+t.label).join("　")));
+  }
+  function sources(card){
+    return h("ul",{class:"fine"},card.metric_ids.map(key=>{
+      const m=metrics[key];
+      if(!m) return h("li",null,key+" · 缺数据");
+      return h("li",null,link(m.name,m.source_url),"　",m.formatted," · ",m.as_of||"日期待核",
+        !eligible.has(key)&&h("span",{class:"miss"}," · 未计分"));
+    }));
+  }
+  const dividends=data.dividend_cards.map(c=>{
+    const available=isNum(c.dividend_yield);
+    return h("article",{class:"yield-item"},
+      h("h3",null,c.name.split(" (")[0],h("small",{class:"muted num"},"　ETF "+c.etf_code)),
+      h("div",{class:"yield-line"},h("b",{class:"num"},available?pct(c.dividend_yield):"—"),
+        h("span",null,"股息率"),h("b",{class:"num"},sg(c.spread_vs_cn10y,2)),h("span",null,"利差（百分点）")),
+      h("div",{class:"small"},c.zone_label,"　",available?"评分 "+fx(c.score)+" / 10":""),
+      h("details",null,h("summary",null,"计算口径与风险提示"),
+        h("p",{class:"fine"},c.dy_basis,"。利差为股息率减中国十年期国债收益率。距年线 ",sg(c.bias_ma250_pct,1,"%"),"。"),
+        h("p",{class:"fine"},c.capacity_warning),sources(c)));
+  });
+  const rows=data.offensive_cards.map(c=>{
+    const ready=isNum(c.pe_pct)||isNum(c.pb_pct);
+    const score=(value,tone)=>h("span",{class:"matrix-score "+tone},
+      h("b",{class:"num"},ready?fx(value):"—"),
+      h("i",{"aria-hidden":"true"},h("i",{style:"width:"+(ready?value*10:0)+"%"})));
+    return h("details",{class:"matrix-row"},
+      h("summary",{class:"matrix-grid"},
+        h("b",null,c.name),score(c.total_buy_score,"buy"),score(c.exit_pressure,"exit"),
+        h("span",{class:"matrix-stage"},ready?c.stage_label:"估值分位待核")),
+      h("div",{class:"matrix-detail"},
+        h("p",null,"估值 ",fx(c.valuation_score,2),"/3.5　盈利 ",fx(c.earnings_score,2),
+          "/2.5　流动性 ",fx(c.macro_liquidity_score,2),"/2.5　拥挤安全 ",fx(c.crowding_safety_score,2),"/1.5"),
+        h("p",null,c.rationale),sources(c)));
+  });
+  const pending=stale||data.demo||missing.length>0;
+  section.append(
+    h("div",{class:"meters"},meter("市场机会",data.cards.bottom,"cold"),meter("撤退压力",data.cards.top,"hot")),
+    h("p",{class:"fine"},h("b",null,pending?"仅供核对 · ":data.regime.name+" · "),
+      missing.length?"缺少"+missing.join("、")+"，暂停仓位试算。":data.exit_ladder_stage,
+      " 两张市场评分卡各 12 分，单项资产各 10 分。"),
+    h("div",{class:"panel v3-panel"},
+      h("div",{class:"yield-pair"},dividends),
+      h("div",{class:"head"},h("h3",null,"进攻资产"),h("span",{class:"small muted"},"展开各行查看四项得分和来源")),
+      h("div",{class:"matrix-grid small muted"},h("span",null,"指数"),h("span",null,"布局分"),h("span",null,"撤退压力"),h("span",{class:"matrix-stage"},"模型区间")),
+      rows),
+    drawer("blueprint","四层仓位与港股观察",pending?"仅展示已有读数":"模型区间，独立于个人组合",
+      h("p",{class:"fine"},data.regime.reason),
+      !pending&&h("ul",{class:"fine"},data.position.layers.map(l=>h("li",null,l.name,"　",l.weight))),
+      h("p",{class:"fine"},"港股极值开关　",data.hk_sniper.ah_premium==null&&data.hk_sniper.hsi_pe==null?"缺少读数":data.hk_sniper.status_label,
+        "。AH 溢价指数 ",fx(data.hk_sniper.ah_premium,2),"，恒指市盈率 ",fx(data.hk_sniper.hsi_pe,2)," 倍。"),
+      h("p",{class:"fine"},"模型区间仅供研究，不会改写下方的个人目标。",h("a",{href:"#macro"},"查看季末四项检查 ↘"))));
+  return section;
 }
 
 function moneyTest(){
@@ -197,9 +255,9 @@ function reading(view,item){
         pmiReading(pmi)+(forecast==null?"缺少可用的业绩预告。":metrics.earnings_positive_rate.note==="voluntary_small_sample"?
           `预告中虽有 ${fx(forecast)}% 报喜，但样本太小。`:`已披露预告的公司中 ${fx(forecast)}% 报喜，不代表所有公司。`)];
     case "T1":
-      return [item.score===3?"触发警戒":item.score?"值得留意":"未触发",
-        item.score===3?riskTriggers(view).slice(0,checks.crowded_metrics.length).join("；")+"。只要一项超过门槛，风险总分不高也要检查。":
-          "同时看单行业、泛科技成交占比，以及热门指数离过去250日均价有多远。这与机会分中的成交分散度看的是同一组数据。"];
+      return [item.score===3?"触发警戒":item.score===1?"缩量集中":item.score?"值得留意":"未触发",
+        item.score===1?"成交集中，但全市场缩量，热门指数仍低于年线。本项只记 1 分。":
+          item.summary.replaceAll("N/A","待核对")];
     case "T2":
       return [item.score===3?"赎回较多":item.score?"出现赎回":"未触发",
         `近4周 ${sg(flow,1," 亿")}，近6周 ${sg(get("nt_flow_6w_yi"),1," 亿")}。正数是净申购，负数是净赎回。两个时间段有重叠，不相加。`];
@@ -285,7 +343,8 @@ function trend(d){
   const x=i=>m.l+(n<=1?iw/2:i*iw/(n-1)), y=v=>m.t+(1-v/12)*ih;
   const svg=s("svg",{viewBox:`0 0 ${W} ${H}`,role:"img","aria-label":"机会与风险评分的历史轨迹"});
   [0,3,6,9,12].forEach(v=>svg.append(s("line",{x1:m.l,x2:W-m.r,y1:y(v),y2:y(v),class:"g-line"}),s("text",{x:m.l-6,y:y(v)+4,"text-anchor":"end",class:"g-txt"},v)));
-  [[8.5,"8.5"],[6.5,"6.5"]].forEach(([v,t])=>svg.append(s("line",{x1:m.l,x2:W-m.r,y1:y(v),y2:y(v),class:"dash"}),s("text",{x:W-m.r+6,y:y(v)+4,class:"g-txt"},t)));
+  const levels=d.cards.top.thresholds.map(t=>t.value);
+  levels.forEach(v=>svg.append(s("line",{x1:m.l,x2:W-m.r,y1:y(v),y2:y(v),class:"dash"}),s("text",{x:W-m.r+6,y:y(v)+4,class:"g-txt"},fx(v))));
   const ticks=Math.min(5,n);
   for(let k=0;k<ticks;k++){ const i=ticks===1?0:Math.round(k*(n-1)/(ticks-1)); if(hist[i]) svg.append(s("text",{x:x(i),y:H-6,"text-anchor":k===0?"start":k===ticks-1?"end":"middle",class:"g-txt"},hist[i].date.slice(5))); }
   const path=key=>hist.map((p,i)=>`${i?"L":"M"}${x(i).toFixed(1)} ${y(p[key]).toFixed(1)}`).join("");
@@ -303,7 +362,7 @@ function trend(d){
   });
   svg.addEventListener("pointerleave",()=>{cross.style.display="none";tip.style.display="none";});
   return drawer("trend","历史分数",`最近 ${n} 次归档`,
-    h("p",{class:"lede"},"虚线为 6.5 和 8.5 分。横轴按归档次序排列，空缺的日期没有补算。"),
+    h("p",{class:"lede"},"虚线为本期撤退压力阈值 "+levels.map(v=>fx(v)).join("、")+" 分。历史分数按当时规则保留，缺失日期没有补算。"),
     box, h("div",{class:"legend"},h("span",null,h("i",{style:"background:var(--cold)"}),"机会分"),h("span",null,h("i",{style:"background:var(--hot)"}),"风险分")));
 }
 
@@ -396,7 +455,7 @@ function news(data){
 
 function audit(view){
   const {data,metrics,eligible}=view;
-  const categories={valuation:"价格与分红",crowding:"行业集中度与融资",national_team:"宽基基金份额",sentiment:"成交与情绪",liquidity:"利率和资金环境",earnings:"经济与盈利",hk_switch:"港股对照"};
+  const categories={dividend_core:"红利股息率与利差",offensive_val:"进攻资产估值",valuation:"价格与分红",crowding:"行业集中度与融资",national_team:"宽基基金份额",sentiment:"成交与情绪",liquidity:"利率和资金环境",earnings:"经济与盈利",hk_switch:"港股对照"};
   const keys=[...new Set(data.metrics.map(item=>item.category))];
   const list=h("div",null);
   const search=h("input",{type:"search",placeholder:"搜指标名称、简称或代码","aria-label":"搜索指标"});
@@ -462,16 +521,22 @@ function navigation(){
   reveal();
 }
 
+async function loadDashboard(){
+  const snapshot=document.getElementById("snapshot");
+  if(snapshot) return JSON.parse(snapshot.textContent);
+  const demo=new URLSearchParams(location.search).has("demo");
+  const response=await fetch((demo?"demo/":"data/")+"latest.json",{cache:"no-store"});
+  if(!response.ok) throw new Error("HTTP "+response.status);
+  return response.json();
+}
+
 async function main(){
   enableGlossary();
   const app=document.getElementById("app");
   try{
-    const demo=new URLSearchParams(location.search).has("demo");
-    const response=await fetch((demo?"demo/":"data/")+"latest.json",{cache:"no-store"});
-    if(!response.ok) throw new Error("HTTP "+response.status);
-    const data=await response.json();
+    const data=await loadDashboard();
     const view=viewFor(data);
-    document.title="配置复盘簿 · A股与港股";
+    document.title="配置复盘簿 V3.0 · A股与港股";
     const chapters=[];
     if(data.demo||view.stale) chapters.push(h("div",{class:"ribbon",role:"status"},data.demo?"这是演示数据，不反映真实市场。":"本期时间异常或超过36小时没有更新，仅展示历史判断。"));
     chapters.push(rotationDesk(view),evidence(view),

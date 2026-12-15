@@ -1,4 +1,4 @@
-"""QQ 邮箱 SMTP 发送模块与《低β时代中国权益投资框架 V2.1》可审计打分报告邮件模板。"""
+"""QQ 邮箱 SMTP 发送模块与《低β时代个人“无KPI·买低卖高”中国权益框架 V3.0》可审计报告模板。"""
 
 from __future__ import annotations
 
@@ -14,24 +14,28 @@ import smtplib
 
 from .models import (
     DimensionScore,
+    DividendAssetScore,
     EtfFlowItem,
     FrameworkReport,
     IndexSnapshot,
     IndustryShareItem,
     MetricPoint,
+    OffensiveAssetScore,
     ParadigmCheckItem,
     ScorecardResult,
 )
 from .news import NewsItem
 
 CATEGORY_LABELS = {
-    "valuation": "① 校准估值锚与3Y滚动ERP",
+    "dividend_core": "★ 红利压舱石核心股息率 (红利低波100 / 南方标普红利50)",
+    "offensive_val": "★ 进攻资产历史估值分位 (中证A500 主攻及全进攻资产)",
+    "valuation": "① 全市场校准估值锚与 3Y 滚动 ERP",
     "crowding": "② 筹码出清度与高频拥挤代理",
-    "national_team": "③ 样本宽基ETF份额追踪",
+    "national_team": "③ 国家队稳市宽基 ETF 份额追踪",
     "sentiment": "④ 市场情绪冰点与博傻代理",
-    "liquidity": "⑤ 内外流动性与分母变量",
+    "liquidity": "⑤ 宏观政策利率、信贷与内外流动性",
     "hk_switch": "⑥ 港股极值反手狙击开关",
-    "earnings": "⑦ 盈利修正与宏观基本面景气",
+    "earnings": "⑦ 企业盈利改善与名义 GDP 景气",
 }
 
 
@@ -42,7 +46,7 @@ class MailConfig:
     smtp_user: str
     smtp_auth_code: str
     mail_to: str
-    from_name: str = "低β中国权益框架打分助手"
+    from_name: str = "低β中国权益框架V3打分助手"
 
 
 def load_env_file(env_path: Path) -> None:
@@ -118,8 +122,7 @@ def _render_dim_sources(dim: DimensionScore, metrics: dict[str, MetricPoint]) ->
         pt = metrics.get(mid)
         if not pt or not pt.evidence.source_url:
             continue
-        key = (pt.evidence.source_name, pt.evidence.source_url)
-        sig = f"{key[0]}|{key[1]}"
+        sig = f"{pt.evidence.source_name}|{pt.evidence.source_url}"
         if sig in seen:
             continue
         seen.add(sig)
@@ -130,6 +133,112 @@ def _render_dim_sources(dim: DimensionScore, metrics: dict[str, MetricPoint]) ->
             f"style='color:#2563eb;text-decoration:none;'>{html.escape(short_name)}{html.escape(as_of)}</a>"
         )
     return " · ".join(links[:3]) if links else "<span style='color:#94a3b8;'>详见底部审计表</span>"
+
+
+def _render_dividend_core_table(
+    cards: list[DividendAssetScore],
+    metrics: dict[str, MetricPoint],
+) -> str:
+    if not cards:
+        return "<p style='color:#64748b;font-size:12.5px;'>暂未获取到红利双雄股息率数据。</p>"
+    rows = []
+    for c in cards:
+        dy_str = f"{c.dividend_yield:.2f}%" if c.dividend_yield is not None else "N/A"
+        sp_str = f"{c.spread_vs_cn10y:+.2f} pct" if c.spread_vs_cn10y is not None else "N/A"
+        val_bits = []
+        if c.pe is not None:
+            val_bits.append(f"PE {c.pe:.2f}x")
+        if c.pb is not None:
+            val_bits.append(f"PB {c.pb:.2f}x")
+        if c.pe_5y_pct is not None:
+            val_bits.append(f"5Y PE分位 {c.pe_5y_pct:.0f}%")
+        if c.bias_ma250_pct is not None:
+            val_bits.append(f"MA250 {c.bias_ma250_pct:+.1f}%")
+        val_txt = " · ".join(val_bits) if val_bits else "-"
+
+        row_bg = "#f0fdf4" if c.light == "green" else ("#fef2f2" if c.light == "red" else "#fffbeb")
+        rows.append(
+            f"<tr style='background:{row_bg};'>"
+            f"<td style='padding:8px;border-bottom:1px solid #e2e8f0;'><b>{html.escape(c.name)}</b><br/>"
+            f"<span style='color:#64748b;font-size:11px;'>口径：{html.escape(c.dy_basis)}</span></td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e2e8f0;text-align:center;white-space:nowrap;'>"
+            f"<span style='font-size:16px;font-weight:bold;color:#0f172a;'>{dy_str}</span><br/>"
+            f"<span style='font-size:11px;color:#0f766e;'>利差 {sp_str}</span></td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e2e8f0;text-align:center;white-space:nowrap;'>"
+            f"<b>{c.score:.1f} / 10</b><br/>{_light_badge(c.light)}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #e2e8f0;line-height:1.45;'>"
+            f"<div><b>{html.escape(c.zone_label)}</b></div>"
+            f"<div style='color:#334155;font-size:12px;margin-top:2px;'>{html.escape(c.suggested_action)}</div>"
+            f"<div style='color:#64748b;font-size:11px;margin-top:2px;'>辅助估值：{html.escape(val_txt)} | 容量提示：{html.escape(c.capacity_warning)}</div>"
+            f"</td></tr>"
+        )
+
+    # 横向对照行（中证红利 / 标普红利机会 / 红利低波）
+    ref_parts = []
+    for mid, label in (("csi_div_dy", "中证红利000922"), ("cspsadrp_dy", "标普红利参考"), ("csih30269_dy", "红利低波参考")):
+        pt = metrics.get(mid)
+        if pt and pt.available:
+            ref_parts.append(f"{label} {pt.formatted_value}")
+    ref_bar = (
+        f"<div style='padding:6px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-top:none;font-size:11.5px;color:#475569;'>"
+        f"<b>红利横向对照：</b>{' · '.join(ref_parts)} | <b>股息铁律：</b>≥5.5%重仓布局 · 4.5%–5.5%舒适持有 · 3.8%–4.5%停买观察 · &lt;3.5%拥挤撤退</div>"
+        if ref_parts
+        else ""
+    )
+
+    return (
+        "<table style='border-collapse:collapse;width:100%;font-size:12.5px;border:1px solid #e2e8f0;'>"
+        "<thead><tr style='background:#f1f5f9;text-align:left;'>"
+        "<th style='padding:7px 8px;width:24%;'>红利压舱石标的</th>"
+        "<th style='padding:7px 8px;width:15%;text-align:center;'>实时股息 / 硬利差</th>"
+        "<th style='padding:7px 8px;width:12%;text-align:center;'>性价比/灯号</th>"
+        "<th style='padding:7px 8px;'>股息率驱动区间 · 操作纪律 · 容量防线</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>{ref_bar}"
+    )
+
+
+def _render_offensive_matrix_table(cards: list[OffensiveAssetScore]) -> str:
+    if not cards:
+        return "<p style='color:#64748b;font-size:12.5px;'>暂未获取到进攻资产多维打分数据。</p>"
+    rows = []
+    for c in cards:
+        is_a500 = c.code == "000510"
+        name_badge = (
+            "<span style='background:#dbeafe;color:#1d4ed8;padding:1px 5px;border-radius:4px;font-size:10.5px;font-weight:bold;'>核心主攻</span>"
+            if is_a500
+            else f"<span style='background:#f1f5f9;color:#475569;padding:1px 5px;border-radius:4px;font-size:10.5px;'>{html.escape(c.asset_tier)}</span>"
+        )
+        row_bg = "#fef2f2" if c.light == "red" else ("#f0fdf4" if c.light == "green" else "#ffffff")
+        exit_color = "#b91c1c" if c.exit_pressure >= 7.5 else ("#d97706" if c.exit_pressure >= 5.0 else "#475569")
+        roe_txt = f" · ROE {c.roe:.1f}%" if c.roe is not None else ""
+        erp_txt = f" · ERP {c.erp:.2f}%" if c.erp is not None else ""
+        rows.append(
+            f"<tr style='background:{row_bg};'>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e2e8f0;white-space:nowrap;'>"
+            f"<b>{html.escape(c.name)}</b> <span style='color:#94a3b8;font-size:11px;'>{html.escape(c.code)}</span><br/>{name_badge}</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e2e8f0;text-align:center;white-space:nowrap;'>"
+            f"<b style='font-size:14px;'>{c.total_buy_score:.1f}</b><span style='color:#64748b;font-size:11px;'>/10</span><br/>"
+            f"<span style='color:{exit_color};font-size:11px;font-weight:bold;'>撤退压 {c.exit_pressure:.1f}</span></td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e2e8f0;font-size:11.5px;white-space:nowrap;'>"
+            f"估值 {c.valuation_score:.1f}/3.5 · 盈利 {c.earnings_score:.1f}/2.5<br/>"
+            f"流动 {c.macro_liquidity_score:.1f}/2.5 · 安全 {c.crowding_safety_score:.1f}/1.5</td>"
+            f"<td style='padding:7px 8px;border-bottom:1px solid #e2e8f0;line-height:1.45;'>"
+            f"<div>{_light_badge(c.light)} <b>{html.escape(c.stage_label)}</b></div>"
+            f"<div style='color:#334155;font-size:11.5px;margin-top:2px;'>{html.escape(c.rationale)}{html.escape(erp_txt)}{html.escape(roe_txt)}</div>"
+            f"<div style='color:#475569;font-size:11.5px;margin-top:2px;'>指令：{html.escape(c.action_plan)}</div>"
+            f"</td></tr>"
+        )
+    return (
+        "<table style='border-collapse:collapse;width:100%;font-size:12px;border:1px solid #e2e8f0;'>"
+        "<thead><tr style='background:#f1f5f9;text-align:left;'>"
+        "<th style='padding:7px 8px;width:17%;'>进攻资产</th>"
+        "<th style='padding:7px 8px;width:13%;text-align:center;'>布局分 / 撤退压</th>"
+        "<th style='padding:7px 8px;width:23%;'>四维拆解 (估值/盈利/流动/安全)</th>"
+        "<th style='padding:7px 8px;'>估值与基本面读数 · 无KPI买低/卖高指令</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table>"
+    )
 
 
 def _render_scorecard(card: ScorecardResult, metrics: dict[str, MetricPoint]) -> str:
@@ -166,7 +275,7 @@ def _render_scorecard(card: ScorecardResult, metrics: dict[str, MetricPoint]) ->
         )
 
     return (
-        f"<div style='margin-top:18px;'>"
+        f"<div style='margin-top:16px;'>"
         f"<div style='display:flex;justify-content:space-between;align-items:center;"
         f"background:#f8fafc;border:1px solid #e2e8f0;border-bottom:none;padding:10px 12px;'>"
         f"<span style='font-size:15px;font-weight:bold;color:#0f172a;'>{html.escape(card.title)}</span>"
@@ -264,12 +373,13 @@ def _render_indices_table(indices: list[IndexSnapshot]) -> str:
         return "<p style='color:#64748b;font-size:12.5px;'>暂未获取到指数行情。</p>"
     rows = []
     for idx in indices:
-        ma_str = " / ".join(f"{v:.1f}" if v is not None else "-" for v in (idx.ma5, idx.ma20, idx.ma60))
+        ma_str = " / ".join(f"{v:.2f}" if (v is not None and v < 20) else (f"{v:.1f}" if v is not None else "-") for v in (idx.ma5, idx.ma20, idx.ma60))
+        px_str = f"{idx.price:.3f}" if idx.price < 20 else f"{idx.price:.2f}"
         rows.append(
             "<tr>"
             f"<td style='padding:6px 8px;border-bottom:1px solid #eee;color:#64748b;'>{html.escape(idx.group)}</td>"
             f"<td style='padding:6px 8px;border-bottom:1px solid #eee;'><b><a href='{html.escape(idx.source_url)}' style='color:#0f172a;text-decoration:none;'>{html.escape(idx.name)}</a></b> <span style='color:#94a3b8;font-size:11px;'>{html.escape(idx.code)}</span></td>"
-            f"<td style='padding:6px 8px;border-bottom:1px solid #eee;text-align:right;'>{idx.price:.2f}</td>"
+            f"<td style='padding:6px 8px;border-bottom:1px solid #eee;text-align:right;'>{px_str}</td>"
             f"<td style='padding:6px 8px;border-bottom:1px solid #eee;text-align:right;color:{_pct_color(idx.change_pct)};font-weight:bold;'>{idx.change_pct:+.2f}%</td>"
             f"<td style='padding:6px 8px;border-bottom:1px solid #eee;font-size:11.5px;'>{ma_str}</td>"
             f"<td style='padding:6px 8px;border-bottom:1px solid #eee;font-size:11.5px;'>{html.escape(idx.trend_note)}</td>"
@@ -345,8 +455,18 @@ def _render_news_list(items: list[NewsItem], empty_hint: str) -> str:
 
 
 def _render_full_provenance_audit_table(metrics: dict[str, MetricPoint]) -> str:
-    """全量数据可验证信息源头审计总表（每个指标附权威源、网页链接、API原始源、口径与原始值）。"""
-    ordered_cats = ("valuation", "crowding", "national_team", "sentiment", "liquidity", "hk_switch", "earnings")
+    """全量数据可验证信息源头审计总表（含红利双雄与全进攻资产估值溯源）。"""
+    ordered_cats = (
+        "dividend_core",
+        "offensive_val",
+        "valuation",
+        "crowding",
+        "national_team",
+        "sentiment",
+        "liquidity",
+        "hk_switch",
+        "earnings",
+    )
     rows = []
     for cat in ordered_cats:
         cat_points = [pt for pt in metrics.values() if pt.category == cat]
@@ -408,7 +528,7 @@ def build_framework_email(
     score_history: list[tuple[str, float, float, str]] | None = None,
     site_url: str = "",
 ) -> tuple[str, str, str]:
-    """构建完整的 HTML + 纯文本可审计打分邮件。"""
+    """构建完整的 HTML + 纯文本可审计 V3.0 打分邮件。"""
     ts_str = report.generated_at.strftime("%Y-%m-%d %H:%M")
     date_str = report.generated_at.strftime("%Y-%m-%d")
     b = report.bottom_card
@@ -416,12 +536,16 @@ def build_framework_email(
     p = report.position_plan
     hk = report.hk_sniper
 
+    valid_dys = [c.dividend_yield for c in report.dividend_cards if c.dividend_yield is not None]
+    avg_dy_str = f"{sum(valid_dys)/len(valid_dys):.2f}%" if valid_dys else "N/A"
+    a500_card = next((c for c in report.offensive_cards if c.code == "000510"), None)
+    a500_kpi = f"{a500_card.total_buy_score:.1f}/10 · {a500_card.stage_label}" if a500_card else "详见进攻矩阵"
+
     subject = (
-        f"【低β框架打分】{p.regime_name} | 抄底 {b.total_score:.1f}/12 · 逃顶 {t.total_score:.1f}/12 "
-        f"| {date_str} ({report.trigger_label})"
+        f"【A股V3框架打分】{p.regime_name} | 抄底 {b.total_score:.1f}/12 · 逃顶 {t.total_score:.1f}/12 "
+        f"| 红利均息 {avg_dy_str} | {date_str} ({report.trigger_label})"
     )
 
-    # 历史打分对比条（若有本地归档）
     hist_html = ""
     if score_history:
         chips = " → ".join(
@@ -441,111 +565,137 @@ def build_framework_email(
             f"<b>数据采集降级/告警提示（已保守处理，未伪造任何数值）：</b><ul style='margin:4px 0 0 18px;padding:0;'>{w_lis}</ul></div>"
         )
 
+    site_link = (
+        f"<div><a href='{html.escape(site_url)}' style='color:#7dd3fc;'>在线可视化版（含历史轨迹与全量溯源）</a></div>"
+        if site_url else ""
+    )
     html_body = (
-        "<div style='font-family:Microsoft YaHei,PingFang SC,Arial,sans-serif;max-width:880px;margin:auto;color:#0f172a;line-height:1.5;'>"
+        "<div style='font-family:Microsoft YaHei,PingFang SC,Arial,sans-serif;max-width:900px;margin:auto;color:#0f172a;line-height:1.5;'>"
         # Header Banner
         f"<div style='background:#0f172a;color:#ffffff;padding:16px 20px;border-radius:8px 8px 0 0;'>"
-        f"<div style='font-size:12px;color:#94a3b8;'>低β时代中国权益投资交易框架 V2.1 · 自动化高频量化评分与源头审计系统</div>"
+        f"<div style='font-size:12px;color:#94a3b8;'>低β时代个人“无KPI·买低卖高”中国权益框架 V3.0 · 红利股息率 + A500全进攻资产多维打分</div>"
         f"<h2 style='margin:6px 0 4px 0;font-size:20px;color:#ffffff;'>{html.escape(p.regime_name)} "
         f"<span style='background:{p.regime_color};color:#fff;font-size:12px;padding:3px 9px;border-radius:12px;vertical-align:middle;'>{html.escape(p.regime_badge)}</span></h2>"
-        + (
-            f"<div style='margin-top:6px;font-size:12px;'><a href='{html.escape(site_url)}' style='color:#7dd3fc;'>在线可视化版（含历史轨迹与全量溯源）</a></div>"
-            if site_url
-            else ""
-        )
-        + f"<div style='font-size:12px;color:#cbd5e1;'>触发任务：{html.escape(report.trigger_label)} · 生成时间：{ts_str} (北京时间) · 定时推送：每周一 / 周四 / 周日</div>"
-        f"</div>"
-        # Summary KPI Cards
+        f"<div style='font-size:12px;color:#cbd5e1;'>触发任务：{html.escape(report.trigger_label)} · 生成时间：{ts_str} (北京时间) · 个人铁律：熊市分批布局 · 牛市分批撤退 · 绝不怕卖飞</div>"
+        f"{site_link}</div>"
+        # Summary KPI Cards (4-up)
         "<div style='border:1px solid #cbd5e1;border-top:none;padding:14px 18px;background:#f8fafc;'>"
         "<table style='width:100%;border-collapse:collapse;'><tr>"
-        f"<td style='width:33%;padding:10px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {b.signal_color};'>"
-        f"<div style='font-size:12px;color:#64748b;'>抄底综合评分 (≥8.5 机会复核)</div>"
-        f"<div style='font-size:24px;font-weight:bold;color:{b.signal_color};margin:4px 0;'>{b.total_score:.1f} <span style='font-size:13px;color:#64748b;'>/ 12</span></div>"
-        f"<div style='font-size:12px;color:#334155;'>{html.escape(b.signal_label)}</div></td>"
-        f"<td style='width:33%;padding:10px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {t.signal_color};'>"
-        f"<div style='font-size:12px;color:#64748b;'>逃顶综合评分 (≥6.5 预警 / ≥8.5 高风险)</div>"
-        f"<div style='font-size:24px;font-weight:bold;color:{t.signal_color};margin:4px 0;'>{t.total_score:.1f} <span style='font-size:13px;color:#64748b;'>/ 12</span></div>"
-        f"<div style='font-size:12px;color:#334155;'>{html.escape(t.signal_label)}</div></td>"
-        f"<td style='width:34%;padding:10px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {p.regime_color};'>"
-        f"<div style='font-size:12px;color:#64748b;'>情景中资总权益仓位 (红利+波段)</div>"
-        f"<div style='font-size:22px;font-weight:bold;color:{p.regime_color};margin:4px 0;'>{html.escape(p.total_china_equity)}</div>"
-        f"<div style='font-size:11.5px;color:#334155;'>红利底仓 {html.escape(p.layer2_dividend)} · 波段仓 {html.escape(p.layer3_valuation_swing)}</div></td>"
+        f"<td style='width:25%;padding:9px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {b.signal_color};'>"
+        f"<div style='font-size:11.5px;color:#64748b;'>全市场抄底分 (≥8.0重击)</div>"
+        f"<div style='font-size:22px;font-weight:bold;color:{b.signal_color};margin:4px 0;'>{b.total_score:.1f} <span style='font-size:12px;color:#64748b;'>/ 12</span></div>"
+        f"<div style='font-size:11.5px;color:#334155;'>{html.escape(b.signal_label)}</div></td>"
+        f"<td style='width:25%;padding:9px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {t.signal_color};'>"
+        f"<div style='font-size:11.5px;color:#64748b;'>无KPI逃顶分 (≥5.5一阶/≥8清仓)</div>"
+        f"<div style='font-size:22px;font-weight:bold;color:{t.signal_color};margin:4px 0;'>{t.total_score:.1f} <span style='font-size:12px;color:#64748b;'>/ 12</span></div>"
+        f"<div style='font-size:11.5px;color:#334155;'>{html.escape(t.signal_label)}</div></td>"
+        f"<td style='width:25%;padding:9px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid #0f766e;'>"
+        f"<div style='font-size:11.5px;color:#64748b;'>红利双雄均息 (100 & 标普50)</div>"
+        f"<div style='font-size:22px;font-weight:bold;color:#0f766e;margin:4px 0;'>{html.escape(avg_dy_str)}</div>"
+        f"<div style='font-size:11.5px;color:#334155;'>目标红利底仓 {html.escape(p.layer2_dividend)}</div></td>"
+        f"<td style='width:25%;padding:9px;background:#ffffff;border:1px solid #e2e8f0;border-top:4px solid {p.regime_color};'>"
+        f"<div style='font-size:11.5px;color:#64748b;'>进攻核心 中证A500</div>"
+        f"<div style='font-size:15px;font-weight:bold;color:{p.regime_color};margin:6px 0;'>{html.escape(a500_kpi)}</div>"
+        f"<div style='font-size:11.5px;color:#334155;'>进攻总仓 {html.escape(p.layer3_valuation_swing)}</div></td>"
         "</tr></table>"
-        f"<div style='margin-top:10px;font-size:12.5px;color:#334155;'><b>判定依据：</b>{html.escape(p.trigger_reason)}</div>"
+        f"<div style='margin-top:10px;font-size:12.5px;color:#334155;'><b>当前区间依据：</b>{html.escape(p.trigger_reason)}</div>"
+        f"<div style='margin-top:4px;font-size:12.5px;color:#b91c1c;'><b>无KPI牛市撤退阶梯：</b>{html.escape(p.exit_ladder_stage)}</div>"
         f"{hist_html}"
         "</div>"
-        # Section 0: Four-layer position blueprint
-        "<h3 style='margin:18px 0 8px 0;font-size:15px;border-left:4px solid #0f172a;padding-left:8px;'>一、四层“哑铃 + 赔率”动态仓位蓝图</h3>"
+        # Section 1: Four-layer position blueprint
+        "<h3 style='margin:18px 0 8px 0;font-size:15px;border-left:4px solid #0f172a;padding-left:8px;'>一、四层“无KPI · 哑铃 + 周期进攻”动态仓位蓝图</h3>"
         "<table style='border-collapse:collapse;width:100%;font-size:12.5px;border:1px solid #e2e8f0;'>"
         "<thead><tr style='background:#f1f5f9;text-align:left;'>"
-        "<th style='padding:7px 8px;'>资产层级</th><th style='padding:7px 8px;'>当前目标权重</th><th style='padding:7px 8px;'>首选低费率工具</th>"
+        "<th style='padding:7px 8px;'>资产层级</th><th style='padding:7px 8px;'>当前目标权重</th><th style='padding:7px 8px;'>核心工具与配置纪律</th>"
         "</tr></thead><tbody>"
-        f"<tr><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>第一层：安全垫与待命子弹</b></td><td style='padding:7px 8px;border-bottom:1px solid #eee;font-weight:bold;'>{html.escape(p.layer1_safe_bond)}</td><td style='padding:7px 8px;border-bottom:1px solid #eee;'>中短久期利率债/政金债ETF、同业存单、货基（长债≤债仓20%）</td></tr>"
-        f"<tr><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>第二层：高FCF红利压舱石</b></td><td style='padding:7px 8px;border-bottom:1px solid #eee;font-weight:bold;'>{html.escape(p.layer2_dividend)}</td><td style='padding:7px 8px;border-bottom:1px solid #eee;'>A股/港股通红利低波、银行/保险高股息、央国企高FCF指数</td></tr>"
-        f"<tr><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>第三层：中资股估值赔率波段仓</b></td><td style='padding:7px 8px;border-bottom:1px solid #eee;font-weight:bold;color:{p.regime_color};'>{html.escape(p.layer3_valuation_swing)}</td><td style='padding:7px 8px;border-bottom:1px solid #eee;'>主攻沪深300 / 中证A500 ETF；绝不追高拥挤单票与微盘</td></tr>"
-        f"<tr><td style='padding:7px 8px;'><b>第四层：全球分散与抗通胀卫星</b></td><td style='padding:7px 8px;font-weight:bold;'>{html.escape(p.layer4_global_satellite)}</td><td style='padding:7px 8px;'>低溢价(≤2%)标普500/发达市场场外定投 + 黄金ETF(≤5%)</td></tr>"
+        f"<tr><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>第一层：安全垫与熊市子弹</b></td><td style='padding:7px 8px;border-bottom:1px solid #eee;font-weight:bold;'>{html.escape(p.layer1_safe_bond)}</td><td style='padding:7px 8px;border-bottom:1px solid #eee;'>中短久期利率债/政金债ETF、同业存单、货基（长久期国债≤债仓20%）</td></tr>"
+        f"<tr><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>第二层：红利压舱石 (独立看股息率)</b></td><td style='padding:7px 8px;border-bottom:1px solid #eee;font-weight:bold;color:#0f766e;'>{html.escape(p.layer2_dividend)}</td><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>红利低波100 (515100) + 南方标普红利50 (515450)</b>；{html.escape(p.dividend_core_guidance)}</td></tr>"
+        f"<tr><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>第三层：周期进攻仓 (买低卖高)</b></td><td style='padding:7px 8px;border-bottom:1px solid #eee;font-weight:bold;color:{p.regime_color};'>{html.escape(p.layer3_valuation_swing)}</td><td style='padding:7px 8px;border-bottom:1px solid #eee;'><b>中证A500为主攻</b> + 优选高赔率进攻资产；{html.escape(p.offensive_core_guidance)}</td></tr>"
+        f"<tr><td style='padding:7px 8px;'><b>第四层：全球复利与抗通胀卫星</b></td><td style='padding:7px 8px;font-weight:bold;'>{html.escape(p.layer4_global_satellite)}</td><td style='padding:7px 8px;'>标普500/纳指100低溢价(≤2%)场外定投 + 黄金ETF(≤5%)，对冲A股周期性</td></tr>"
         "</tbody></table>"
         f"<ul style='margin:8px 0 0 18px;padding:0;font-size:12px;color:#334155;'>{disc_items}</ul>"
-        # Section 1 & 2: Dual Scorecards
-        "<h3 style='margin:20px 0 6px 0;font-size:15px;border-left:4px solid #16a34a;padding-left:8px;'>二、双面量化评分卡（混合频率代理）</h3>"
+        # Section 2: Dividend Core Monitor
+        "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #0f766e;padding-left:8px;'>二、红利压舱石专属监控：红利低波100 & 南方标普红利50（股息率核心驱动）</h3>"
+        + _render_dividend_core_table(report.dividend_cards, report.metrics)
+        # Section 3: Offensive Assets Multi-Factor Matrix
+        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #2563eb;padding-left:8px;'>三、进攻资产多维统一评估矩阵（中证A500领衔 · 估值分位 × 盈利改善 × 政策流动 × 撤退压）</h3>"
+        + _render_offensive_matrix_table(report.offensive_cards)
+        # Section 4: Market-wide Dual Scorecards
+        + "<h3 style='margin:20px 0 6px 0;font-size:15px;border-left:4px solid #16a34a;padding-left:8px;'>四、全市场双面量化评分卡（全高频去滞后代理）</h3>"
         + _render_scorecard(b, report.metrics)
         + _render_scorecard(t, report.metrics)
-        # Section 3: High-frequency proxy details
-        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #2563eb;padding-left:8px;'>三、高频代理明细（样本 ETF / 申万行业拥挤 / 港股狙击开关）</h3>"
-        + "<div style='font-size:13px;font-weight:bold;margin:8px 0 5px 0;'>3.1 样本 6 只宽基 ETF 份额与净申赎监测（上交所/深交所官方源）</div>"
+        # Section 5: High-frequency proxy details
+        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #0284c7;padding-left:8px;'>五、高频代理明细（国家队稳市 ETF / 申万行业拥挤 / 港股狙击开关）</h3>"
+        + "<div style='font-size:13px;font-weight:bold;margin:8px 0 5px 0;'>5.1 国家队核心 6 只宽基 ETF 份额与净申赎监测（上交所/深交所官方源）</div>"
         + _render_etf_table(report.etf_flows)
-        + "<div style='font-size:13px;font-weight:bold;margin:14px 0 5px 0;'>3.2 申万一级 31 行业成交拥挤度排名 Top 8（单行业>18% 或 TMT>40% 亮红灯）</div>"
+        + "<div style='font-size:13px;font-weight:bold;margin:14px 0 5px 0;'>5.2 申万一级 31 行业成交拥挤度排名 Top 8（高位放量下单行业>18% 或 TMT>40% 亮红灯）</div>"
         + _render_industries_table(report.top_industries)
         + "<div style='margin-top:14px;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid "
         + ("#16a34a" if hk.triggered else "#64748b")
         + ";'>"
-        + f"<div style='font-size:13px;font-weight:bold;'>3.3 港股极值反手狙击开关：{html.escape(hk.status_label)}</div>"
+        + f"<div style='font-size:13px;font-weight:bold;'>5.3 港股极值反手狙击开关：{html.escape(hk.status_label)}</div>"
         + f"<div style='font-size:12px;color:#334155;margin-top:4px;'>{html.escape(hk.summary)}</div>"
         + "</div>"
-        # Section 4: Benchmark Indices
-        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #0284c7;padding-left:8px;'>四、核心宽基与四层资产均线监控（含 MA250 乖离率）</h3>"
+        # Section 6: Benchmark Indices & Paradigm Checks
+        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #7c3aed;padding-left:8px;'>六、四层资产核心标的均线监控 & 四大范式切换温度计</h3>"
         + _render_indices_table(report.indices)
-        # Section 5: Paradigm Checks
-        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #7c3aed;padding-left:8px;'>五、四大范式切换温度计（季末复核辅助追踪）</h3>"
+        + "<div style='margin-top:14px;'>"
         + _render_paradigm_table(report.paradigm_checks)
-        # Section 6: Policy & Institution News
-        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #ea580c;padding-left:8px;'>六、定性佐证：海外投行（高盛/大摩等）与国内政策源头快讯</h3>"
+        + "</div>"
+        # Section 7: Policy & Institution News
+        + "<h3 style='margin:20px 0 8px 0;font-size:15px;border-left:4px solid #ea580c;padding-left:8px;'>七、定性佐证：海外投行（高盛/大摩等）与国内政策源头快讯</h3>"
         + "<div style='font-size:12.5px;font-weight:bold;margin:6px 0;'>🏦 海外机构观点</div>"
         + _render_news_list(report.institution_news, "近周期暂无匹配的新增海外投行中国股市观点。")
-        + "<div style='font-size:12.5px;font-weight:bold;margin:10px 0 6px 0;'>📜 国内宏观与资本市场政策</div>"
+        + "<div style='font-size:12.5px;font-weight:bold;margin:10px 0 6px 0;'>📜 国内宏观与资本市场稳市政策</div>"
         + _render_news_list(report.policy_news, "近周期暂无匹配的新增国内核心政策要闻。")
-        # Section 7: Full Verifiable Source Audit Table
-        + "<h3 style='margin:22px 0 8px 0;font-size:15px;border-left:4px solid #0f766e;padding-left:8px;'>七、全量指标可验证信息源头审计总表（一键直达原始核验页与 API）</h3>"
-        + "<p style='font-size:11.5px;color:#475569;margin:0 0 8px 0;'>以下列出本报告每一项量化数据的权威出处、所属交易日/报告期、浏览器核验页链接、程序请求 API 链接与计算公式，方便您逐项交叉核验。</p>"
+        # Section 8: Full Verifiable Source Audit Table
+        + "<h3 style='margin:22px 0 8px 0;font-size:15px;border-left:4px solid #0f766e;padding-left:8px;'>八、全量指标可验证信息源头审计总表（一键直达原始核验页与 API）</h3>"
+        + "<p style='font-size:11.5px;color:#475569;margin:0 0 8px 0;'>以下列出本报告每一项量化数据的权威出处、所属交易日/报告期、浏览器核验页链接、程序请求 API 链接与计算公式，方便逐项交叉核验。</p>"
         + _render_full_provenance_audit_table(report.metrics)
         + warn_html
         + "<div style='margin-top:18px;padding-top:10px;border-top:1px solid #e2e8f0;font-size:11px;color:#94a3b8;'>"
-        "免责声明：本邮件由低β时代中国权益投资框架自动化程序基于公开官方/市场数据生成，仅作为个人纪律化复盘参考，不构成投资建议。</div>"
+        "免责声明：本邮件由低β时代个人“无KPI·买低卖高”中国权益框架 V3.0 自动化程序基于公开官方/市场数据生成，仅作为个人纪律化复盘参考，不构成投资建议。</div>"
         + "</div>"
     )
 
-    # ── 纯文本版本（同样保留完整打分 + 每个数据的具体源头 URL） ────────────
+    # ── 纯文本版本（同步呈现红利双雄 + 进攻资产多维打分 + 全量可验证源头） ──
     lines = [
         subject,
+        *([f"在线可视化版：{site_url}"] if site_url else []),
         f"生成时间：{ts_str} (北京时间) | 触发任务：{report.trigger_label}",
-    ]
-    if site_url:
-        lines.append(f"在线可视化版：{site_url}")
-    lines += [
         "",
-        "=== 综合结论与四层动态仓位 ===",
+        "=== 综合结论与四层动态仓位 (V3.0 无KPI买低卖高体系) ===",
         f"当前区间：{p.regime_name} ({p.regime_badge})",
         f"判定依据：{p.trigger_reason}",
-        f"抄底总分：{b.total_score:.1f} / 12 ({b.signal_label})",
-        f"逃顶总分：{t.total_score:.1f} / 12 ({t.signal_label})",
-        f"情景示例：中资总权益 {p.total_china_equity} [红利底仓 {p.layer2_dividend} + 波段仓 {p.layer3_valuation_swing}] | 安全垫短债 {p.layer1_safe_bond} | 全球卫星 {p.layer4_global_satellite}",
+        f"撤退阶梯：{p.exit_ladder_stage}",
+        f"全市场抄底：{b.total_score:.1f} / 12 ({b.signal_label})",
+        f"全市场逃顶：{t.total_score:.1f} / 12 ({t.signal_label})",
+        f"目标仓位：中资总权益 {p.total_china_equity} [红利双雄 {p.layer2_dividend} + 周期进攻仓 {p.layer3_valuation_swing}] | 安全垫短债 {p.layer1_safe_bond} | 全球卫星 {p.layer4_global_satellite}",
         "",
-        "=== 抄底综合评分卡 (满分 12 分) ===",
+        "=== 红利压舱石专属监控 (红利低波100 & 南方标普红利50 · 股息率核心驱动) ===",
     ]
+    for dc in report.dividend_cards:
+        dy_s = f"{dc.dividend_yield:.2f}%" if dc.dividend_yield is not None else "N/A"
+        sp_s = f"{dc.spread_vs_cn10y:+.2f}pct" if dc.spread_vs_cn10y is not None else "N/A"
+        lines.append(
+            f"- {dc.name}: 股息率 {dy_s} (利差 {sp_s}) | 得分 {dc.score:.1f}/10 [{dc.light}] | {dc.zone_label}\n"
+            f"  操作: {dc.suggested_action}\n"
+            f"  容量提示: {dc.capacity_warning}"
+        )
+    lines.append("")
+    lines.append("=== 进攻资产多维统一评估矩阵 (中证A500主攻 + 全部进攻资产) ===")
+    for oc in report.offensive_cards:
+        lines.append(
+            f"- {oc.name}({oc.code}, {oc.asset_tier}): 布局分 {oc.total_buy_score:.1f}/10 [估{oc.valuation_score:.1f}+盈{oc.earnings_score:.1f}+流{oc.macro_liquidity_score:.1f}+安{oc.crowding_safety_score:.1f}] | 撤退压 {oc.exit_pressure:.1f}/10 [{oc.light}] => {oc.stage_label}\n"
+            f"  读数: {oc.rationale}\n"
+            f"  指令: {oc.action_plan}"
+        )
+    lines.append("")
+    lines.append("=== 全市场抄底综合评分卡 (满分 12 分) ===")
     for d in b.dimensions:
         lines.append(f"- {d.name}: {d.score:.1f}/{d.max_score:.0f} [{d.light}] | {d.summary}")
     lines.append("")
-    lines.append("=== 逃顶综合评分卡 (满分 12 分) ===")
+    lines.append("=== 全市场逃顶与分批撤退评分卡 (满分 12 分) ===")
     if t.resonance_detail:
         lines.append(f"! 共振提示: {t.resonance_detail}")
     for d in t.dimensions:
@@ -554,7 +704,7 @@ def build_framework_email(
     lines.append("=== 港股极值反手狙击开关 ===")
     lines.append(f"{hk.status_label} | {hk.summary}")
     lines.append("")
-    lines.append("=== 样本宽基 ETF 份额与净申赎 ===")
+    lines.append("=== 国家队核心宽基 ETF 份额与净申赎 ===")
     for e in report.etf_flows:
         f2 = f"{e.flow_2w_yi:+.1f}亿" if e.flow_2w_yi is not None else "N/A"
         f4 = f"{e.flow_4w_yi:+.1f}亿" if e.flow_4w_yi is not None else "N/A"

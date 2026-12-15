@@ -65,6 +65,28 @@ class MonitorStorage:
                 payload_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS dividend_yield_history (
+                trade_date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                dividend_yield REAL NOT NULL,
+                spread_cn10y REAL,
+                pe REAL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (trade_date, code)
+            );
+            CREATE INDEX IF NOT EXISTS idx_div_yield_code_date ON dividend_yield_history(code, trade_date);
+
+            CREATE TABLE IF NOT EXISTS industry_share_history (
+                trade_date TEXT NOT NULL,
+                bk_code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                share_1d_pct REAL NOT NULL,
+                turnover_1d_yi REAL NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (trade_date, bk_code)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ind_share_bk_date ON industry_share_history(bk_code, trade_date);
             """
         )
         with self.write_transaction():
@@ -277,9 +299,99 @@ class MonitorStorage:
             )
         return items
 
+    # ── 红利核心资产每日股息率归档（自动积累本土股息率历史序列） ───────────
+    def save_dividend_yield(
+        self,
+        trade_date: str,
+        code: str,
+        dividend_yield: float,
+        spread_cn10y: float | None = None,
+        pe: float | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO dividend_yield_history
+                (trade_date, code, dividend_yield, spread_cn10y, pe, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trade_date, code) DO UPDATE SET
+                dividend_yield = excluded.dividend_yield,
+                spread_cn10y = excluded.spread_cn10y,
+                pe = excluded.pe,
+                updated_at = excluded.updated_at
+            """,
+            (trade_date[:10], code, dividend_yield, spread_cn10y, pe, int(time.time())),
+        )
+        self.conn.commit()
+
+    def get_dividend_yield_history(self, code: str, limit: int = 750) -> list[tuple[str, float]]:
+        rows = self.conn.execute(
+            """
+            SELECT trade_date, dividend_yield
+            FROM dividend_yield_history
+            WHERE code = ?
+            ORDER BY trade_date ASC
+            LIMIT ?
+            """,
+            (code, limit),
+        ).fetchall()
+        return [(str(r[0]), float(r[1])) for r in rows]
+
+    # ── 申万一级行业每日成交占比留痕（push2his 限流时自动回补真实 5 日均值） ─
+    def save_industry_shares(
+        self,
+        trade_date: str,
+        rows: list[tuple[str, str, float, float]],
+    ) -> None:
+        if not rows or not trade_date:
+            return
+        now_ts = int(time.time())
+        dt = trade_date[:10]
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO industry_share_history
+                    (trade_date, bk_code, name, share_1d_pct, turnover_1d_yi, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date, bk_code) DO UPDATE SET
+                    name = excluded.name,
+                    share_1d_pct = excluded.share_1d_pct,
+                    turnover_1d_yi = excluded.turnover_1d_yi,
+                    updated_at = excluded.updated_at
+                """,
+                [(dt, bk, nm, sh, amt, now_ts) for bk, nm, sh, amt in rows],
+            )
+
+    def get_industry_5d_avg_shares(self, min_days: int = 3, *, sessions: list[str] | None = None) -> tuple[dict[str, float], int]:
+        """从本地留痕计算各行业近 5 个交易日真实均值占比；不足 min_days 则返回空。"""
+        dts = [
+            str(r[0])
+            for r in self.conn.execute(
+                """
+                SELECT DISTINCT trade_date FROM industry_share_history
+                ORDER BY trade_date DESC LIMIT 5
+                """
+            ).fetchall()
+        ]
+        if len(dts) < min_days or (sessions is not None and (len(sessions) != 5 or dts[::-1] != sessions)):
+            return {}, len(dts)
+        placeholders = ",".join("?" for _ in dts)
+        rows = self.conn.execute(
+            f"""
+            SELECT bk_code, AVG(share_1d_pct)
+            FROM industry_share_history
+            WHERE trade_date IN ({placeholders})
+            GROUP BY bk_code HAVING COUNT(*) = ?
+            """,
+            [*dts, len(dts)],
+        ).fetchall()
+        return {str(r[0]): round(float(r[1]), 2) for r in rows}, len(dts)
+
     def prune_old(self, retain_days: int = 120) -> None:
         cutoff_news = int((datetime.now(timezone.utc) - timedelta(days=30)).timestamp())
         cutoff_hist = (datetime.now(LOCAL_TZ) - timedelta(days=max(retain_days, 365))).strftime("%Y-%m-%d")
+        cutoff_div = (datetime.now(LOCAL_TZ) - timedelta(days=max(retain_days, 1095))).strftime("%Y-%m-%d")
         self.conn.execute("DELETE FROM seen_news WHERE seen_at < ?", (cutoff_news,))
         self.conn.execute("DELETE FROM etf_share_history WHERE trade_date < ?", (cutoff_hist,))
+        self.conn.execute("DELETE FROM industry_share_history WHERE trade_date < ?", (cutoff_hist,))
+        self.conn.execute("DELETE FROM dividend_yield_history WHERE trade_date < ?", (cutoff_div,))
         self.conn.commit()

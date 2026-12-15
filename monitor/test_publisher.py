@@ -11,7 +11,7 @@ from unittest import mock
 from monitor.app import NightlyUpdateError, main, run_framework_report
 from monitor.mailer import MailConfig, build_framework_email
 from monitor.models import LOCAL_TZ, IndexSnapshot, MetricPoint, SourceEvidence
-from monitor.pages import seed_history, validate
+from monitor.pages import main as pages_main, publish_snapshot, seed_history, validate, write_offline
 from monitor.publisher import (
     PublishError, build_site_payload, publish_report, resolve_publish_dirs, write_site_files,
 )
@@ -40,6 +40,68 @@ def _git(*args, cwd):
 
 
 class PublisherTests(unittest.TestCase):
+    def test_offline_escapes_embedded_news_and_needs_no_external_assets(self):
+        payload = build_site_payload(_report())
+        payload["warnings"] = ["</script><script>unexpected()</script>"]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "offline.html"
+            write_offline(TEMPLATE_DIR, payload, target)
+            text = target.read_text("utf-8")
+            self.assertNotIn("<script>unexpected()", text)
+            self.assertNotIn("<script defer src=", text)
+            self.assertNotIn('rel="stylesheet"', text)
+            embedded = text.split('id="snapshot">', 1)[1].split("</script>", 1)[0]
+            self.assertEqual(json.loads(embedded), payload)
+
+    def test_publish_only_public_v3_snapshot(self):
+        payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+        payload["trigger_label"] = "本地发布测试"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, work = root / "origin.git", root / "work"
+            _git("init", "--bare", "-b", "main", str(remote), cwd=root)
+            _git("clone", str(remote), str(work), cwd=root)
+            path = work / "site/data/latest.json"
+            path.parent.mkdir(parents=True)
+            path.write_text("{}")
+            _git("add", "site/data/latest.json", cwd=work)
+            _git("-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init", cwd=work)
+            _git("push", "origin", "main", cwd=work)
+            (work / ".env").write_text("private")
+            (work / "portfolio-private.json").write_text("{}")
+            with mock.patch("monitor.pages.ROOT", work):
+                publish_snapshot(payload)
+                tree = _git("--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main", cwd=root)
+                self.assertEqual(tree, "site/data/latest.json")
+                self.assertEqual(json.loads(path.read_text("utf-8")), payload)
+                path.write_text("local edit")
+                with self.assertRaises(PublishError):
+                    publish_snapshot(payload)
+                self.assertEqual(path.read_text(), "local edit")
+
+    def test_failed_rotation_preserves_public_and_local_snapshots(self):
+        def collect(argv):
+            self.assertIn("--no-publish", argv)
+            path = Path(argv[1]) / "data/latest.json"
+            path.parent.mkdir()
+            path.write_bytes((TEMPLATE_DIR / "data/latest.json").read_bytes())
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("monitor.pages.ROOT", Path(tmp)), \
+             mock.patch("monitor.pages.run_monitor", side_effect=collect), \
+             mock.patch("monitor.pages.collect_rotation", return_value={"assets": {}}):
+            tracked = Path(tmp) / "site/data/latest.json"
+            local = Path(tmp) / "nightly_site/data/latest.json"
+            for path in (tracked, local):
+                path.parent.mkdir(parents=True)
+            before = (TEMPLATE_DIR / "data/latest.json").read_bytes()
+            tracked.write_bytes(before)
+            local.write_bytes(b"last dashboard")
+            with self.assertRaisesRegex(ValueError, "估值"):
+                pages_main(["--prepare"])
+            self.assertEqual(tracked.read_bytes(), before)
+            self.assertEqual(local.read_bytes(), b"last dashboard")
+
     def test_pages_rejects_incomplete_snapshot(self):
         payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
         validate(payload)
@@ -71,6 +133,11 @@ class PublisherTests(unittest.TestCase):
         text = json.dumps(payload, allow_nan=False)  # NaN 必须已被清洗
         data = json.loads(text)
         self.assertEqual(data["schema"], 1)
+        self.assertEqual(data["strategy_version"], "3.0")
+        self.assertEqual([c["etf_code"] for c in data["dividend_cards"]], ["515100", "515450"])
+        self.assertEqual(len(data["offensive_cards"]), 7)
+        self.assertEqual([t["value"] for t in data["cards"]["top"]["thresholds"]], [5.5, 6.5, 8.0])
+        self.assertIn("exit_ladder_stage", data)
         self.assertEqual(len(data["cards"]["bottom"]["dimensions"]), 6)
         self.assertEqual(len(data["cards"]["top"]["dimensions"]), 5)
         self.assertEqual([p["date"] for p in data["history"]], ["2026-11-25", "2026-11-26"])

@@ -1,4 +1,4 @@
-"""《低β时代中国权益投资交易框架 V2.1》主调度器与 CLI 入口。
+"""《低β时代中国权益投资交易框架 V3.0》主调度器与 CLI 入口。
 
 默认定时：每周一、周四、周日 20:30（北京时间 UTC+8）汇总打分并推送含全量可验证源头的邮件；
 其余交易日盘后静默归档 ETF 份额与指标快照至 SQLite，支持随时手动 `--send-report` 立即打分发信。
@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 import json
@@ -147,6 +148,9 @@ def serialize_report_summary(report: FrameworkReport) -> dict:
         "generated_at": report.generated_at.isoformat(),
         "trigger_label": report.trigger_label,
         "regime": report.position_plan.regime_name,
+        "exit_ladder_stage": report.position_plan.exit_ladder_stage,
+        "dividend_cards": [asdict(card) for card in report.dividend_cards],
+        "offensive_cards": [asdict(card) for card in report.offensive_cards],
         "bottom_score": report.bottom_card.total_score,
         "top_score": report.top_card.total_score,
         "bottom_dimensions": [
@@ -459,7 +463,7 @@ def setup_logging(log_file: Path | None = None) -> None:
 def main(argv: list[str] | None = None) -> int:
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(
-        description="低β时代中国权益投资框架 V2.1 量化打分与每周一/四/日定时邮件服务"
+        description="低β时代中国权益投资框架 V3.0 量化打分与每周一/四/日定时邮件服务"
     )
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
     parser.add_argument("--env", default=str(root / ".env"))
@@ -559,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         days_str = " / ".join(WEEKDAY_NAMES[d] for d in config["schedule_weekdays"])
         subject = f"【连接测试成功】低β中国权益框架打分服务 ({now_str})"
         html_body = (
-            f"<h3>低β时代中国权益投资框架 V2.1 邮件通道测试成功 🎉</h3>"
+            f"<h3>低β时代中国权益投资框架 V3.0 邮件通道测试成功 🎉</h3>"
             f"<p>发送时间：{now_str} (北京时间)</p>"
             f"<p>定时推送计划：每 <b>{days_str}</b> 的 <b>{config['schedule_time']}</b>（北京时间）自动汇总打分并附带全量可验证数据信息源头。</p>"
         )

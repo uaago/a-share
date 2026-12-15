@@ -11,6 +11,7 @@ import time
 import urllib.parse
 
 from .http_client import http_get_bytes, http_get_json, http_get_text, parse_biff8_xls, safe_float
+from .storage import MonitorStorage
 from .models import (
     LOCAL_TZ,
     EtfFlowItem,
@@ -473,6 +474,100 @@ def compute_rolling_erp_stats(
     return latest, mean_v, std_v, zscore, pct_rank, len(erps)
 
 
+def parse_eastmoney_jjcc_boxes(html_text: str) -> list[tuple[str, list[tuple[str, str, float]]]]:
+    """解析天天基金网 ETF 股票投资明细（返回 [(报告期名称, [(代码, 名称, 占净值权重%), ...]), ...]）。"""
+    boxes = re.findall(r"<div class='box'>(.*?)</div></div>", html_text or "", re.S)
+    parsed_boxes: list[tuple[str, list[tuple[str, str, float]]]] = []
+    for box in boxes:
+        m_title = re.search(r"<label class='left'>(.*?)</label>", box, re.S)
+        period = re.sub(r"<[^>]+>", "", m_title.group(1)).replace("&nbsp;", " ").strip() if m_title else ""
+        trs = re.findall(r"<tr>(.*?)</tr>", box, re.S)
+        if not trs:
+            continue
+        headers = [re.sub(r"<[^>]+>", "", h).strip() for h in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", trs[0], re.S)]
+        pct_idx = next((i for i, h in enumerate(headers) if "占净值" in h or "比例" in h), -1)
+        if pct_idx < 0:
+            continue
+        rows: list[tuple[str, str, float]] = []
+        for tr in trs[1:]:
+            tds = [re.sub(r"<[^>]+>", "", td).strip() for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+            if len(tds) > pct_idx and re.fullmatch(r"\d{6}", tds[1]):
+                w = safe_float(tds[pct_idx])
+                if w is not None and w > 0:
+                    rows.append((tds[1], tds[2], w))
+        if rows:
+            parsed_boxes.append((period, rows))
+    return parsed_boxes
+
+
+def _fetch_tencent_stock_fundamentals(codes: list[str]) -> tuple[dict[str, dict], str]:
+    """批量调用腾讯财经实时行情，提取个股最新股价、PE-TTM(f39)、PB(f46)与股息率(f64)。"""
+    tx_codes = [("sh" + c if c.startswith(("6", "9")) else "sz" + c) for c in dict.fromkeys(codes) if c]
+    out: dict[str, dict] = {}
+    first_url = ""
+    for i in range(0, len(tx_codes), 40):
+        batch = tx_codes[i : i + 40]
+        url = f"https://qt.gtimg.cn/q={','.join(batch)}"
+        if not first_url:
+            first_url = url
+        raw = http_get_text(url, encoding="gbk", timeout=10, retries=2)
+        for line in raw.strip().splitlines():
+            if "=" not in line:
+                continue
+            parts = line.split("=", 1)[1].strip('"; ').split("~")
+            if len(parts) > 65:
+                c = parts[2].strip()
+                out[c] = {
+                    "name": parts[1].strip(),
+                    "price": safe_float(parts[3]),
+                    "pe_ttm": safe_float(parts[39]),
+                    "pb": safe_float(parts[46]),
+                    "dy": safe_float(parts[64]),
+                }
+    return out, first_url
+
+
+def compute_weighted_constituent_stats(
+    holdings: list[tuple[str, str, float]],
+    quotes: dict[str, dict],
+) -> dict[str, object] | None:
+    """按持仓净值权重穿透计算 ETF 组合实时加权股息率、调和加权 PE-TTM 与调和加权 PB。"""
+    if not holdings or not quotes:
+        return None
+    dy_w = dy_sum = 0.0
+    pe_w = pe_inv_sum = 0.0
+    pb_w = pb_inv_sum = 0.0
+    matched = 0
+    top_details: list[str] = []
+    for code, name, w in holdings:
+        q = quotes.get(code)
+        if not q:
+            continue
+        if q.get("dy") is not None:
+            matched += 1
+            dy_w += w
+            dy_sum += w * float(q["dy"])
+            if len(top_details) < 5:
+                top_details.append(f"{name}({w:.1f}%,息{float(q['dy']):.2f}%)")
+        if q.get("pe_ttm") and float(q["pe_ttm"]) > 0:
+            pe_w += w
+            pe_inv_sum += w / float(q["pe_ttm"])
+        if q.get("pb") and float(q["pb"]) > 0:
+            pb_w += w
+            pb_inv_sum += w / float(q["pb"])
+    if dy_w <= 0:
+        return None
+    return {
+        "dy": round(dy_sum / dy_w, 2),
+        "pe": round(pe_w / pe_inv_sum, 2) if pe_inv_sum > 0 else None,
+        "pb": round(pb_w / pb_inv_sum, 2) if pb_inv_sum > 0 else None,
+        "coverage_pct": round(dy_w, 1),
+        "matched": matched,
+        "total": len(holdings),
+        "top_summary": ", ".join(top_details),
+    }
+
+
 # ── 各业务维度采集函数 ────────────────────────────────────────────────────
 
 def collect_index_snapshots(
@@ -615,9 +710,17 @@ def collect_valuation_metrics(
             "东方财富中债国债收益率曲线", "https://data.eastmoney.com/cjsj/zgzs.html", treasury_url, str(exc),
         )
 
-    # 2) 中证指数公司官方每日 indicator.xls
+    # 2) 中证指数公司官方每日 indicator.xls（覆盖全指/300/A500/红利低波100/中证红利/中证500/科创50）
     csi_data: dict[str, tuple[dict[str, object], str]] = {}
-    for code, label in (("000985", "中证全指"), ("000300", "沪深300"), ("000510", "中证A500"), ("000922", "中证红利")):
+    for code, label in (
+        ("000985", "中证全指"),
+        ("000300", "沪深300"),
+        ("000510", "中证A500"),
+        ("930955", "红利低波100"),
+        ("000922", "中证红利"),
+        ("000905", "中证500"),
+        ("000688", "科创50"),
+    ):
         try:
             csi_data[code] = _fetch_csindex_indicator_xls(code)
         except Exception as exc:
@@ -672,17 +775,112 @@ def collect_valuation_metrics(
             "CSIndex indicator.xls 获取失败",
         )
 
-    if "000510" in csi_data and csi_data["000510"][0]["pe2"] is not None:
+    if "000510" in csi_data:
         r510, u510 = csi_data["000510"]
-        metrics["csi_a500_pe"] = MetricPoint(
-            metric_id="csi_a500_pe", category="valuation", name="中证A500 PE (P/E2)",
-            value=round(float(r510["pe2"]), 2), unit="x", formatted_value=f"{float(r510['pe2']):.2f}x", status="live",
+        if r510["pe2"] is not None:
+            metrics["csi_a500_pe"] = MetricPoint(
+                metric_id="csi_a500_pe", category="offensive_val", name="中证A500 PE (计算股本 P/E2)",
+                value=round(float(r510["pe2"]), 2), unit="x", formatted_value=f"{float(r510['pe2']):.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司 (CSIndex)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                    api_url=u510, as_of=str(r510["date"]), fetched_at=fetched,
+                    formula="000510indicator.xls 字段 P/E2",
+                    raw_excerpt=f"Date={r510['date']}, P/E1={r510['pe1']}, P/E2={r510['pe2']}, D/P1={r510['dp1']}%, D/P2={r510['dp2']}%",
+                ),
+            )
+        if r510["pe1"] is not None:
+            metrics["csi_a500_pe1"] = MetricPoint(
+                metric_id="csi_a500_pe1", category="offensive_val", name="中证A500 PE (总股本 P/E1)",
+                value=round(float(r510["pe1"]), 2), unit="x", formatted_value=f"{float(r510['pe1']):.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司 (CSIndex)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                    api_url=u510, as_of=str(r510["date"]), fetched_at=fetched,
+                    formula="000510indicator.xls 字段 P/E1",
+                    raw_excerpt=f"Date={r510['date']}, P/E1={r510['pe1']}",
+                ),
+            )
+        if r510["dp1"] is not None:
+            metrics["csi_a500_dy"] = MetricPoint(
+                metric_id="csi_a500_dy", category="offensive_val", name="中证A500 股息率 (D/P1)",
+                value=round(float(r510["dp1"]), 2), unit="%", formatted_value=f"{float(r510['dp1']):.2f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司 (CSIndex)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                    api_url=u510, as_of=str(r510["date"]), fetched_at=fetched,
+                    formula="000510indicator.xls 字段 D/P1（总股本股息率）",
+                    raw_excerpt=f"Date={r510['date']}, D/P1={r510['dp1']}%, D/P2={r510['dp2']}%",
+                ),
+            )
+
+    # 2b) 红利低波100 (930955) 官方股息率与估值指标（红利压舱石核心①）
+    if "930955" in csi_data:
+        r955, u955 = csi_data["930955"]
+        dp1_955 = safe_float(r955["dp1"])
+        dp2_955 = safe_float(r955["dp2"])
+        pe1_955 = safe_float(r955["pe1"])
+        pe2_955 = safe_float(r955["pe2"])
+        if dp1_955 is not None:
+            metrics["div100_dy"] = MetricPoint(
+                metric_id="div100_dy", category="dividend_core", name="红利低波100 (930955) 官方股息率 (D/P1)",
+                value=round(dp1_955, 2), unit="%",
+                formatted_value=f"{dp1_955:.2f}%" + (f" (D/P2 {dp2_955:.2f}%)" if dp2_955 is not None else ""),
+                status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方每日指标表 (CSIndex 930955)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=930955",
+                    api_url=u955, as_of=str(r955["date"]), fetched_at=fetched,
+                    formula="930955indicator.xls 字段 D/P1（总股本股息率，保守主口径；附计算股本 D/P2）",
+                    raw_excerpt=f"Date={r955['date']}, D/P1={dp1_955:.2f}%, D/P2={dp2_955}%, P/E1={pe1_955}, P/E2={pe2_955}",
+                ),
+            )
+            if cn10y_latest is not None:
+                sp955 = round(dp1_955 - cn10y_latest, 2)
+                metrics["div100_spread_cn10y"] = MetricPoint(
+                    metric_id="div100_spread_cn10y", category="dividend_core",
+                    name="红利低波100 股息−10Y国债硬利差",
+                    value=sp955, unit="pct", formatted_value=f"{sp955:+.2f} pct", status="live",
+                    evidence=SourceEvidence(
+                        source_name="CSIndex 930955 股息率 + 中债 10Y 国债收益率合成",
+                        source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=930955",
+                        api_url=u955, as_of=str(r955["date"]), fetched_at=fetched,
+                        formula="红利低波100官方股息率 D/P1 - 中国10年期国债收益率（≥+3.8pct 高息重击，<+2.0pct 拥挤撤退）",
+                        raw_excerpt=f"{dp1_955:.2f}% - {cn10y_latest:.2f}% = {sp955:+.2f}pct",
+                    ),
+                )
+        if pe1_955 is not None:
+            metrics["div100_pe"] = MetricPoint(
+                metric_id="div100_pe", category="dividend_core", name="红利低波100 (930955) 官方 PE (P/E1)",
+                value=round(pe1_955, 2), unit="x", formatted_value=f"{pe1_955:.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司 (CSIndex 930955)",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=930955",
+                    api_url=u955, as_of=str(r955["date"]), fetched_at=fetched,
+                    formula="930955indicator.xls 字段 P/E1（附 P/E2 参考）",
+                    raw_excerpt=f"P/E1={pe1_955}, P/E2={pe2_955}",
+                ),
+            )
+    else:
+        metrics["div100_dy"] = _make_unavailable(
+            "div100_dy", "dividend_core", "红利低波100 (930955) 官方股息率",
+            "中证指数有限公司 (CSIndex 930955)",
+            "https://www.csindex.com.cn/#/indices/family/detail?indexCode=930955",
+            "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/autofile/indicator/930955indicator.xls",
+            "CSIndex 930955 indicator.xls 获取失败",
+        )
+
+    if "000688" in csi_data and csi_data["000688"][0]["pe2"] is not None:
+        r688, u688 = csi_data["000688"]
+        metrics["star50_csi_pe"] = MetricPoint(
+            metric_id="star50_csi_pe", category="offensive_val", name="科创50 官方全口径 PE (CSIndex P/E2)",
+            value=round(float(r688["pe2"]), 2), unit="x", formatted_value=f"{float(r688['pe2']):.2f}x", status="live",
             evidence=SourceEvidence(
-                source_name="中证指数有限公司 (CSIndex)",
-                source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
-                api_url=u510, as_of=str(r510["date"]), fetched_at=fetched,
-                formula="000510indicator.xls 字段 P/E2",
-                raw_excerpt=f"Date={r510['date']}, P/E1={r510['pe1']}, P/E2={r510['pe2']}, D/P1={r510['dp1']}%",
+                source_name="中证指数有限公司 (CSIndex 000688)",
+                source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000688",
+                api_url=u688, as_of=str(r688["date"]), fetched_at=fetched,
+                formula="000688indicator.xls 字段 P/E2（含亏损股真实整体估值，用于防范第三方PE剔除亏损股失真）",
+                raw_excerpt=f"Date={r688['date']}, P/E1={r688['pe1']}, P/E2={r688['pe2']}, D/P1={r688['dp1']}%",
             ),
         )
 
@@ -838,6 +1036,331 @@ def collect_valuation_metrics(
     return cn10y_by_date, danjuan_map, treasury_rows
 
 
+def collect_dividend_and_offensive_metrics(
+    metrics: dict[str, MetricPoint],
+    cn10y_by_date: dict[str, float],
+    danjuan_map: dict[str, dict],
+    storage,
+    warnings: list[str],
+) -> None:
+    """采集红利双雄(红利低波100/南方标普红利50)股息率与全进攻资产(中证A500及宽基/成长/港股)历史估值分位。"""
+    fetched = _now_str()
+    today_s = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    cn10y_pt = metrics.get("cn10y_yield")
+    cn10y_latest = cn10y_pt.value if (cn10y_pt and cn10y_pt.available) else None
+
+    # 1) 红利低波100 (930955) 近5年官方 PE 历史分位 + 本地 SQLite 股息率归档
+    try:
+        rows955, url955 = _fetch_csindex_perf_history("930955", days=1850)
+        pes955 = [
+            (_fmt_date_ymd(str(r.get("tradeDate") or "")), float(r["peg"]))
+            for r in rows955
+            if safe_float(r.get("peg")) and float(r["peg"]) > 0
+        ]
+        if len(pes955) >= 20:
+            vals = [x[1] for x in pes955]
+            latest_dt, latest_pe = pes955[-1]
+            pct955 = round((sum(1 for x in vals if x <= latest_pe) / len(vals)) * 100.0, 1)
+            metrics["div100_pe_5y_pct"] = MetricPoint(
+                metric_id="div100_pe_5y_pct", category="dividend_core",
+                name="红利低波100 (930955) 近5年PE历史分位",
+                value=pct955, unit="%", formatted_value=f"{pct955:.1f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方 930955 近5年日度序列",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=930955",
+                    api_url=url955, as_of=latest_dt, fetched_at=fetched,
+                    formula="当前官方 PE(peg) 在近5年日度样本中的百分位（辅助观察低利率环境下的估值水位）",
+                    raw_excerpt=f"PE={latest_pe:.2f}x | 5Y区间[{min(vals):.2f}x ~ {max(vals):.2f}x], 中位={statistics.median(vals):.2f}x, n={len(vals)}",
+                ),
+            )
+    except Exception as exc:
+        warnings.append(f"红利低波100 (930955) 5年历史PE拉取失败: {exc}")
+
+    div100_dy_pt = metrics.get("div100_dy")
+    if storage is not None and div100_dy_pt and div100_dy_pt.available:
+        div100_sp = metrics.get("div100_spread_cn10y")
+        div100_pe = metrics.get("div100_pe")
+        storage.save_dividend_yield(
+            div100_dy_pt.evidence.as_of or today_s,
+            "930955",
+            float(div100_dy_pt.value),
+            div100_sp.value if (div100_sp and div100_sp.available) else None,
+            div100_pe.value if (div100_pe and div100_pe.available) else None,
+        )
+
+    # 2) 南方标普中国A股大盘红利低波50ETF (515450) —— 全持仓50股穿透实时加权股息率/PE/PB
+    jjcc_url = "https://fundf10.eastmoney.com/FundArchivesDatas.aspx?type=jjcc&code=515450&topline=60&year=&month="
+    try:
+        jjcc_html = http_get_text(jjcc_url, headers={"Referer": "https://fundf10.eastmoney.com/"}, timeout=12, retries=2)
+        boxes = parse_eastmoney_jjcc_boxes(jjcc_html)
+        if not boxes:
+            raise ValueError("未解析到公开持仓明细")
+        # 优先选取最新一期全仓覆盖（权重合计≥75%，如半年报/年报全部50股），同时保留最新季报重仓作交叉核验
+        full_box = next((b for b in boxes if sum(x[2] for x in b[1]) >= 75.0), None)
+        if full_box is None:
+            raise ValueError("缺少覆盖至少 75% 净值的持仓明细")
+        latest_q_box = boxes[0] if boxes[0][0] != full_box[0] else None
+        all_codes = [c for c, _, _ in full_box[1]]
+        if latest_q_box:
+            all_codes.extend(c for c, _, _ in latest_q_box[1])
+        stock_quotes, qt_api_url = _fetch_tencent_stock_fundamentals(all_codes)
+        full_stats = compute_weighted_constituent_stats(full_box[1], stock_quotes)
+        q_stats = compute_weighted_constituent_stats(latest_q_box[1], stock_quotes) if latest_q_box else None
+        if full_stats is None or full_stats["coverage_pct"] < 75.0:
+            raise ValueError("可核对股息率的持仓覆盖不足 75%")
+        sp_dy = float(full_stats["dy"])
+        sp_pe = full_stats["pe"]
+        sp_pb = full_stats["pb"]
+        cross_note = (
+            f" | 最新季报重仓({latest_q_box[0].split()[-1]},{q_stats['matched']}股,{q_stats['coverage_pct']:.0f}%权重)交叉核验={q_stats['dy']:.2f}%"
+            if (latest_q_box and q_stats)
+            else ""
+        )
+        metrics["sp_div50_dy"] = MetricPoint(
+            metric_id="sp_div50_dy", category="dividend_core",
+            name="南方标普红利50 (515450) 组合穿透实时股息率",
+            value=sp_dy, unit="%", formatted_value=f"{sp_dy:.2f}%", status="live",
+            evidence=SourceEvidence(
+                source_name="天天基金515450全持仓明细 + 腾讯财经个股实时TTM股息率",
+                source_url="https://fundf10.eastmoney.com/ccmx_515450.html",
+                api_url=qt_api_url or jjcc_url,
+                as_of=today_s, fetched_at=fetched,
+                formula="Σ(成分股占净值权重 × 个股实时TTM股息率) / 覆盖权重合计（以最近一期全仓50股为主口径，并附最新季报重仓交叉核验）",
+                raw_excerpt=(
+                    f"主口径({full_box[0].split()[-1]}): {full_stats['matched']}/{full_stats['total']}股, "
+                    f"权重覆盖{full_stats['coverage_pct']:.1f}%, 加权股息率={sp_dy:.2f}%{cross_note} | "
+                    f"前5持仓: {full_stats['top_summary']}"
+                ),
+            ),
+        )
+        if cn10y_latest is not None:
+            sp50_spread = round(sp_dy - cn10y_latest, 2)
+            metrics["sp_div50_spread_cn10y"] = MetricPoint(
+                metric_id="sp_div50_spread_cn10y", category="dividend_core",
+                name="南方标普红利50 股息−10Y国债硬利差",
+                value=sp50_spread, unit="pct", formatted_value=f"{sp50_spread:+.2f} pct", status="live",
+                evidence=SourceEvidence(
+                    source_name="515450穿透实时股息率 + 中债10Y国债收益率合成",
+                    source_url="https://fundf10.eastmoney.com/ccmx_515450.html",
+                    api_url=qt_api_url or jjcc_url,
+                    as_of=today_s, fetched_at=fetched,
+                    formula="南方标普红利50穿透股息率 - 中国10年期国债收益率",
+                    raw_excerpt=f"{sp_dy:.2f}% - {cn10y_latest:.2f}% = {sp50_spread:+.2f}pct",
+                ),
+            )
+        if sp_pe is not None:
+            metrics["sp_div50_pe"] = MetricPoint(
+                metric_id="sp_div50_pe", category="dividend_core",
+                name="南方标普红利50 (515450) 组合穿透 PE-TTM",
+                value=float(sp_pe), unit="x", formatted_value=f"{float(sp_pe):.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="天天基金515450全持仓 + 腾讯财经实时PE-TTM",
+                    source_url="https://fundf10.eastmoney.com/ccmx_515450.html",
+                    api_url=qt_api_url or jjcc_url,
+                    as_of=today_s, fetched_at=fetched,
+                    formula="成分股权重调和平均 PE-TTM = Σw / Σ(w / PE_i)",
+                    raw_excerpt=f"PE-TTM={float(sp_pe):.2f}x" + (f", PB={float(sp_pb):.2f}x" if sp_pb else ""),
+                ),
+            )
+        if sp_pb is not None:
+            metrics["sp_div50_pb"] = MetricPoint(
+                metric_id="sp_div50_pb", category="dividend_core",
+                name="南方标普红利50 (515450) 组合穿透 PB",
+                value=float(sp_pb), unit="x", formatted_value=f"{float(sp_pb):.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="天天基金515450全持仓 + 腾讯财经实时PB",
+                    source_url="https://fundf10.eastmoney.com/ccmx_515450.html",
+                    api_url=qt_api_url or jjcc_url,
+                    as_of=today_s, fetched_at=fetched,
+                    formula="成分股权重调和平均 PB = Σw / Σ(w / PB_i)",
+                    raw_excerpt=f"PB={float(sp_pb):.2f}x",
+                ),
+            )
+        if storage is not None:
+            storage.save_dividend_yield(
+                today_s,
+                "515450",
+                sp_dy,
+                round(sp_dy - cn10y_latest, 2) if cn10y_latest is not None else None,
+                float(sp_pe) if sp_pe is not None else None,
+            )
+    except Exception as exc:
+        warnings.append(f"南方标普红利50 (515450) 穿透持仓股息率计算失败: {exc}")
+        metrics["sp_div50_dy"] = _make_unavailable(
+            "sp_div50_dy", "dividend_core", "南方标普红利50 (515450) 穿透股息率",
+            "天天基金 + 腾讯财经", "https://fundf10.eastmoney.com/ccmx_515450.html", jjcc_url, str(exc),
+        )
+
+    # 3) 中证A500 (000510) 官方全历史 PE 分位 & 实时 ERP / Z-Score（核心进攻宽基！）
+    try:
+        rows510, url510 = _fetch_csindex_perf_history("000510", days=1850)
+        pe_series_510 = [
+            (_fmt_date_ymd(str(r.get("tradeDate") or "")), float(r["peg"]))
+            for r in rows510
+            if safe_float(r.get("peg")) and float(r["peg"]) > 0
+        ]
+        if len(pe_series_510) >= 20:
+            vals510 = [x[1] for x in pe_series_510]
+            dt510, pe510_now = pe_series_510[-1]
+            pct510 = round((sum(1 for x in vals510 if x <= pe510_now) / len(vals510)) * 100.0, 1)
+            metrics["csi_a500_pe_ttm"] = MetricPoint(
+                metric_id="csi_a500_pe_ttm", category="offensive_val",
+                name="中证A500 官方滚动 PE (CSIndex peg)",
+                value=round(pe510_now, 2), unit="x", formatted_value=f"{pe510_now:.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方 000510 全历史日度序列",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                    api_url=url510, as_of=dt510, fetched_at=fetched,
+                    formula="中证A500官方日度市盈率 peg（自2024年发布以来完整日频样本）",
+                    raw_excerpt=f"Date={dt510}, PE={pe510_now:.2f}x (历史区间 {min(vals510):.2f}x~{max(vals510):.2f}x, 中位 {statistics.median(vals510):.2f}x, n={len(vals510)})",
+                ),
+            )
+            metrics["csi_a500_pe_hist_pct"] = MetricPoint(
+                metric_id="csi_a500_pe_hist_pct", category="offensive_val",
+                name="中证A500 全发布期 PE 历史分位",
+                value=pct510, unit="%", formatted_value=f"{pct510:.1f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="中证指数有限公司官方 000510 历史序列",
+                    source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                    api_url=url510, as_of=dt510, fetched_at=fetched,
+                    formula=f"当前 PE 在中证A500全发布期({len(vals510)}交易日)中的历史百分位（注：发布于2024年9月，评估时同步联动沪深300长周期分位交叉校验）",
+                    raw_excerpt=f"分位={pct510:.1f}% (当前{pe510_now:.2f}x vs 中位{statistics.median(vals510):.2f}x, n={len(vals510)})",
+                ),
+            )
+            erp510 = compute_rolling_erp_stats(pe_series_510, cn10y_by_date) if cn10y_by_date else None
+            if erp510 is not None:
+                e_now, e_mean, e_std, e_z, e_pct, e_n = erp510
+                metrics["csi_a500_erp"] = MetricPoint(
+                    metric_id="csi_a500_erp", category="offensive_val",
+                    name="中证A500 实时股权风险溢价 (ERP)",
+                    value=round(e_now, 2), unit="%", formatted_value=f"{e_now:.2f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="CSIndex 000510 日度PE + 中债10Y国债收益率",
+                        source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                        api_url=url510, as_of=dt510, fetched_at=fetched,
+                        formula="ERP = (100 / 中证A500 PE) - 中国10Y国债收益率",
+                        raw_excerpt=f"ERP={e_now:.2f}% (均值={e_mean:.2f}%, SD={e_std:.2f}%, Z={e_z:+.2f}, 分位={e_pct:.1f}%, n={e_n})",
+                    ),
+                )
+                metrics["csi_a500_erp_pct"] = MetricPoint(
+                    metric_id="csi_a500_erp_pct", category="offensive_val",
+                    name="中证A500 ERP 历史分位",
+                    value=round(e_pct, 1), unit="%", formatted_value=f"{e_pct:.1f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="CSIndex 000510 + 中债10Y",
+                        source_url="https://www.csindex.com.cn/#/indices/family/detail?indexCode=000510",
+                        api_url=url510, as_of=dt510, fetched_at=fetched,
+                        formula="中证A500 ERP 全历史百分位（越高越便宜，越低越贵）",
+                        raw_excerpt=f"ERP分位={e_pct:.1f}% (Z={e_z:+.2f} SD, n={e_n})",
+                    ),
+                )
+    except Exception as exc:
+        warnings.append(f"中证A500 (000510) 历史估值分位拉取失败: {exc}")
+
+    # 4) 从已拉取的蛋卷全市场估值中心提取全进攻资产历史 PE%/PB%/ROE/DY（零额外网络请求！）
+    dj_url = "https://danjuanfunds.com/djapi/index_eva/dj"
+    dj_page = "https://danjuanfunds.com/djmodule/value-center"
+    offensive_dj_map = (
+        ("SH000300", "hs300", "沪深300", False),
+        ("SH000905", "csi500", "中证500", True),
+        ("SZ399006", "chinext", "创业板指", True),
+        ("SH000688", "star50", "科创50", True),
+        ("HKHSI", "hsi", "恒生指数", False),
+        ("HKHSTECH", "hstech", "恒生科技", False),
+    )
+    for dj_sym, prefix, label, emit_pe in offensive_dj_map:
+        item = danjuan_map.get(dj_sym)
+        if not item:
+            continue
+        dt = datetime.fromtimestamp(int(item["ts"]) / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d") if item.get("ts") else today_s
+        pe_v = safe_float(item.get("pe"))
+        pe_p = safe_float(item.get("pe_percentile"))
+        pb_v = safe_float(item.get("pb"))
+        pb_p = safe_float(item.get("pb_percentile"))
+        dy_v = safe_float(item.get("yeild"))
+        roe_v = safe_float(item.get("roe"))
+        raw_base = (
+            f"{dj_sym}: PE={pe_v:.2f}x(分位{pe_p*100:.1f}%)" if (pe_v is not None and pe_p is not None) else f"{dj_sym}"
+        ) + (f", PB={pb_v:.2f}x(分位{pb_p*100:.1f}%)" if (pb_v is not None and pb_p is not None) else "") + (
+            f", ROE={roe_v*100:.1f}%" if roe_v is not None else ""
+        )
+
+        if emit_pe and pe_v is not None:
+            metrics[f"{prefix}_pe"] = MetricPoint(
+                metric_id=f"{prefix}_pe", category="offensive_val", name=f"{label} PE-TTM",
+                value=round(pe_v, 2), unit="x", formatted_value=f"{pe_v:.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} 滚动市盈率 PE-TTM", raw_excerpt=raw_base,
+                ),
+            )
+        if pe_p is not None:
+            pct_val = round(pe_p * 100.0, 1)
+            metrics[f"{prefix}_pe_pct"] = MetricPoint(
+                metric_id=f"{prefix}_pe_pct", category="offensive_val", name=f"{label} PE 历史分位",
+                value=pct_val, unit="%", formatted_value=f"{pct_val:.1f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} PE-TTM 长期历史分位（越低越具左侧赔率）", raw_excerpt=raw_base,
+                ),
+            )
+        if pb_v is not None:
+            metrics[f"{prefix}_pb"] = MetricPoint(
+                metric_id=f"{prefix}_pb", category="offensive_val", name=f"{label} 市净率 PB",
+                value=round(pb_v, 2), unit="x", formatted_value=f"{pb_v:.2f}x", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} 市净率 PB", raw_excerpt=raw_base,
+                ),
+            )
+        if pb_p is not None:
+            pb_pct_val = round(pb_p * 100.0, 1)
+            metrics[f"{prefix}_pb_pct"] = MetricPoint(
+                metric_id=f"{prefix}_pb_pct", category="offensive_val", name=f"{label} PB 历史分位",
+                value=pb_pct_val, unit="%", formatted_value=f"{pb_pct_val:.1f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} PB 长期历史分位（用于防范成长/周期股PE失真陷阱）", raw_excerpt=raw_base,
+                ),
+            )
+        if roe_v is not None:
+            roe_pct = round(roe_v * 100.0, 1)
+            metrics[f"{prefix}_roe"] = MetricPoint(
+                metric_id=f"{prefix}_roe", category="offensive_val", name=f"{label} 净资产收益率 ROE",
+                value=roe_pct, unit="%", formatted_value=f"{roe_pct:.1f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} 成分股加权 ROE（衡量盈利质量）", raw_excerpt=raw_base,
+                ),
+            )
+        if dy_v is not None and prefix in ("csi500", "chinext", "hsi"):
+            dy_pct = round(dy_v * 100.0, 2)
+            metrics[f"{prefix}_dy"] = MetricPoint(
+                metric_id=f"{prefix}_dy", category="offensive_val", name=f"{label} 股息率",
+                value=dy_pct, unit="%", formatted_value=f"{dy_pct:.2f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (雪球)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} 股息率 yeild × 100%", raw_excerpt=raw_base,
+                ),
+            )
+
+    # 蛋卷红利基准横向参照（标普红利 CSPSADRP / 红利低波 CSIH30269）
+    for dj_sym, mid, label in (("CSPSADRP", "cspsadrp_dy", "标普红利机会(参考) 股息率"), ("CSIH30269", "csih30269_dy", "中证红利低波(参考) 股息率")):
+        item = danjuan_map.get(dj_sym)
+        if item and safe_float(item.get("yeild")) is not None:
+            dy_pct = round(float(item["yeild"]) * 100.0, 2)
+            dt = datetime.fromtimestamp(int(item["ts"]) / 1000.0, tz=LOCAL_TZ).strftime("%Y-%m-%d") if item.get("ts") else today_s
+            metrics[mid] = MetricPoint(
+                metric_id=mid, category="dividend_core", name=label,
+                value=dy_pct, unit="%", formatted_value=f"{dy_pct:.2f}%", status="live",
+                evidence=SourceEvidence(
+                    source_name="蛋卷基金指数估值中心 (红利横向参照)", source_url=dj_page, api_url=dj_url,
+                    as_of=dt, fetched_at=fetched, formula=f"{dj_sym} 股息率参考（与红利低波100/南方标普红利50交叉对照）",
+                    raw_excerpt=f"{dj_sym}: DY={dy_pct:.2f}%, PE={item.get('pe')}, PB={item.get('pb')}",
+                ),
+            )
+
+
 def _fetch_sina_industry_fallback() -> tuple[list[IndustryShareItem], str]:
     """新浪财经行业板块实时成交额（当东财 push2 限流时的稳健零限流备用源）。"""
     url = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
@@ -902,6 +1425,7 @@ def collect_crowding_and_margin_metrics(
     total_ashare_5d_turnover_yi: float | None,
     warnings: list[str],
     sessions: list[str] | None = None,
+    storage: MonitorStorage | None = None,
 ) -> tuple[list[IndustryShareItem], dict[str, float]]:
     """维度②：行业成交占比（优先申万31行业，自动回退新浪行业板块）+ 热门主线MA250乖离 + 两融集中度。"""
     fetched = _now_str()
@@ -910,6 +1434,7 @@ def collect_crowding_and_margin_metrics(
 
     # 1) 行业成交额占比：优先东方财富申万31一级行业，若 push2 限流则无缝降级至新浪行业板块
     raw_inds: list[IndustryShareItem] = []
+    rows_map = {}
     ind_source_name = ""
     ind_api_url = ""
     ind_status = "live"
@@ -922,7 +1447,7 @@ def collect_crowding_and_margin_metrics(
 
     try:
         secids = [f"90.{bk}" for bk, _, _ in SHENWAN_31_INDUSTRIES]
-        rows_map, ulist_url = _fetch_eastmoney_ulist(secids, fields="f2,f3,f6,f12,f13,f14")
+        rows_map, ulist_url = _fetch_eastmoney_ulist(secids, fields="f2,f3,f6,f12,f13,f14,f124")
         total_1d_rmb = 0.0
         for bk, name, is_tmt in SHENWAN_31_INDUSTRIES:
             r = rows_map.get(f"90.{bk}")
@@ -983,6 +1508,23 @@ def collect_crowding_and_margin_metrics(
         except Exception as exc2:
             warnings.append(f"行业成交额(东财+新浪)均抓取失败: {exc} / {exc2}")
 
+    # 仅归档有明确行情日期的完整样本。五日回补必须与全市场交易日完全相同。
+    local_shares = {}
+    if storage is not None and sessions and ind_status == "live" and len(raw_inds) == len(SHENWAN_31_INDUSTRIES):
+        timestamps = [safe_float(rows_map[f"90.{item.bk_code}"].get("f124")) for item in raw_inds]
+        if all(ts and 0 < ts < 1e10 and datetime.fromtimestamp(ts, LOCAL_TZ).date().isoformat() == sessions[-1]
+               for ts in timestamps) and all(item.turnover_1d_yi > 0 for item in raw_inds):
+            storage.save_industry_shares(sessions[-1], [
+                (x.bk_code, x.name, x.share_1d_pct, x.turnover_1d_yi) for x in raw_inds
+            ])
+        if not sw_shares and not any(item.share_5d_pct is not None for item in raw_inds):
+            local_shares, _ = storage.get_industry_5d_avg_shares(min_days=5, sessions=sessions)
+            if all(item.bk_code in local_shares for item in raw_inds):
+                for ind in raw_inds:
+                    ind.share_5d_pct = local_shares[ind.bk_code]
+            else:
+                local_shares = {}
+
     if raw_inds:
         top_industries = raw_inds[:10]
         top1_1d = raw_inds[0]
@@ -1032,6 +1574,14 @@ def collect_crowding_and_margin_metrics(
                 raw_excerpt=", ".join(f"{x.name} {(x.share_5d_pct if has_exact_5d else x.share_1d_pct):.2f}%" for x in tmt_items),
             ),
         )
+
+    if local_shares:
+        for key in ("sw1_top1_5d_share", "sw1_tmt_5d_share"):
+            ev = metrics[key].evidence
+            ev.source_name += " · 本地五日归档"
+            ev.formula = f"{sessions[0]} 至 {sessions[-1]} 逐日计算31个行业的成交额占比，再取五日均值。" + (
+                "取最高行业。" if key == "sw1_top1_5d_share" else "合计电子、计算机、通信、传媒。"
+            )
 
     if sw_shares:
         # Keep daily turnover from the quote provider separate from the five-day series.
@@ -1976,6 +2526,95 @@ def collect_liquidity_and_hk_metrics(
                 ),
             )
 
+    # 10) 中国 LPR 1年期 / 5年期（国内宽货币政策利率锚）
+    lpr_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPTA_WEB_RATE",
+                "columns": "TRADE_DATE,LPR1Y,LPR5Y",
+                "pageNumber": "1",
+                "pageSize": "3",
+                "sortColumns": "TRADE_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        lpr_data = http_get_json(lpr_url)
+        lpr_rows = ((lpr_data if isinstance(lpr_data, dict) else {}).get("result") or {}).get("data") or []
+        if lpr_rows:
+            r0 = lpr_rows[0]
+            lpr_dt = _fmt_date_ymd(str(r0.get("TRADE_DATE") or ""))
+            lpr1 = safe_float(r0.get("LPR1Y"))
+            lpr5 = safe_float(r0.get("LPR5Y"))
+            prev1 = safe_float(lpr_rows[1].get("LPR1Y")) if len(lpr_rows) > 1 else None
+            if lpr1 is not None:
+                chg_note = f" (前值 {prev1:.2f}%)" if prev1 is not None else ""
+                metrics["lpr_1y"] = MetricPoint(
+                    metric_id="lpr_1y", category="liquidity", name="中国 1 年期 LPR 贷款市场报价利率",
+                    value=round(lpr1, 2), unit="%", formatted_value=f"{lpr1:.2f}%{chg_note}", status="live",
+                    evidence=SourceEvidence(
+                        source_name="中国人民银行 / 东方财富 LPR 数据中心",
+                        source_url="https://data.eastmoney.com/cjsj/globalRateLpr.html", api_url=lpr_url,
+                        as_of=lpr_dt, fetched_at=fetched,
+                        formula="1年期贷款市场报价利率 LPR（衡量国内货币政策宽松位置）",
+                        raw_excerpt=f"Date={lpr_dt}, LPR1Y={lpr1:.2f}%, LPR5Y={lpr5}%",
+                    ),
+                )
+            if lpr5 is not None:
+                metrics["lpr_5y"] = MetricPoint(
+                    metric_id="lpr_5y", category="liquidity", name="中国 5 年期以上 LPR",
+                    value=round(lpr5, 2), unit="%", formatted_value=f"{lpr5:.2f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="中国人民银行 / 东方财富 LPR 数据中心",
+                        source_url="https://data.eastmoney.com/cjsj/globalRateLpr.html", api_url=lpr_url,
+                        as_of=lpr_dt, fetched_at=fetched,
+                        formula="5年期以上 LPR（地产与中长期企业融资定价锚）",
+                        raw_excerpt=f"Date={lpr_dt}, LPR5Y={lpr5:.2f}%",
+                    ),
+                )
+    except Exception as exc:
+        warnings.append(f"LPR 政策利率抓取失败: {exc}")
+
+    # 11) 中国新增人民币贷款当月及累计同比（信用脉冲与私人部门借贷意愿代理）
+    loan_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_ECONOMY_RMB_LOAN",
+                "columns": "REPORT_DATE,TIME,RMB_LOAN,RMB_LOAN_SAME,RMB_LOAN_ACCUMULATE,LOAN_ACCUMULATE_SAME",
+                "pageNumber": "1",
+                "pageSize": "3",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        ld = http_get_json(loan_url)
+        lrows = ((ld if isinstance(ld, dict) else {}).get("result") or {}).get("data") or []
+        if lrows:
+            r0 = lrows[0]
+            period = str(r0.get("TIME") or _fmt_date_ymd(str(r0.get("REPORT_DATE") or "")))
+            loan_amt = safe_float(r0.get("RMB_LOAN"))
+            loan_yoy = safe_float(r0.get("RMB_LOAN_SAME"))
+            acc_yoy = safe_float(r0.get("LOAN_ACCUMULATE_SAME"))
+            if acc_yoy is not None:
+                metrics["rmb_loan_acc_yoy"] = MetricPoint(
+                    metric_id="rmb_loan_acc_yoy", category="liquidity", name="新增人民币贷款累计同比",
+                    value=round(acc_yoy, 1), unit="%", formatted_value=f"{acc_yoy:+.1f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="中国人民银行 / 东方财富新增信贷数据",
+                        source_url="https://data.eastmoney.com/cjsj/xzxd.html", api_url=loan_url,
+                        as_of=period, fetched_at=fetched,
+                        formula="年内新增人民币贷款累计同比增速（校验实体信贷脉冲是否摆脱缩表/债务去化拖累）",
+                        raw_excerpt=f"{period}: 当月新增={loan_amt}亿(同比{loan_yoy:+.1f}%), 累计同比={acc_yoy:+.1f}%" if loan_yoy is not None else f"{period}: 累计同比={acc_yoy:+.1f}%",
+                    ),
+                )
+    except Exception as exc:
+        warnings.append(f"新增人民币贷款数据抓取失败: {exc}")
+
 
 def collect_earnings_and_macro_metrics(
     metrics: dict[str, MetricPoint],
@@ -2127,6 +2766,65 @@ def collect_earnings_and_macro_metrics(
     except Exception as exc:
         warnings.append(f"业绩预告预喜率抓取失败: {exc}")
 
+    # 4) 中国 GDP 实际累计同比 & 估算名义 GDP 累计同比（盈利名义增长总盘子锚）
+    gdp_url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+        + urllib.parse.urlencode(
+            {
+                "reportName": "RPT_ECONOMY_GDP",
+                "columns": "REPORT_DATE,TIME,DOMESTICL_PRODUCT_BASE,SUM_SAME",
+                "pageNumber": "1",
+                "pageSize": "8",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+            }
+        )
+    )
+    try:
+        gd = http_get_json(gdp_url)
+        grows = ((gd if isinstance(gd, dict) else {}).get("result") or {}).get("data") or []
+        if grows:
+            g0 = grows[0]
+            g_period = str(g0.get("TIME") or "")
+            g_real = safe_float(g0.get("SUM_SAME"))
+            g_base = safe_float(g0.get("DOMESTICL_PRODUCT_BASE"))
+            g_dt0 = _fmt_date_ymd(str(g0.get("REPORT_DATE") or ""))
+            if g_real is not None:
+                metrics["gdp_real_yoy"] = MetricPoint(
+                    metric_id="gdp_real_yoy", category="earnings", name="中国实际 GDP 累计同比",
+                    value=round(g_real, 2), unit="%", formatted_value=f"{g_real:+.1f}%", status="live",
+                    evidence=SourceEvidence(
+                        source_name="国家统计局 / 东方财富国民经济核算",
+                        source_url="https://data.eastmoney.com/cjsj/gdp.html", api_url=gdp_url,
+                        as_of=g_dt0 or g_period, fetched_at=fetched,
+                        formula="国内生产总值不变价累计同比增长率（对照组：低β周期下官方目标下台阶至~4.5%）",
+                        raw_excerpt=f"{g_period}: 实际GDP同比={g_real:+.1f}%, 现价累计={g_base}亿元",
+                    ),
+                )
+            # 按去年同报告月份对齐估算现价名义 GDP 同比（直接决定上市公司营收/盈利总盘子斜率）
+            if g_base and g_base > 0 and len(g_dt0) >= 10:
+                prev_year_dt = f"{int(g_dt0[:4]) - 1}{g_dt0[4:]}"
+                match_prev = next(
+                    (r for r in grows[1:] if _fmt_date_ymd(str(r.get("REPORT_DATE") or "")) == prev_year_dt),
+                    None,
+                )
+                prev_base = safe_float(match_prev.get("DOMESTICL_PRODUCT_BASE")) if match_prev else None
+                if prev_base and prev_base > 0:
+                    nom_yoy = round(((g_base / prev_base) - 1.0) * 100.0, 2)
+                    metrics["gdp_nominal_yoy"] = MetricPoint(
+                        metric_id="gdp_nominal_yoy", category="earnings", name="中国名义 GDP 估算累计同比",
+                        value=nom_yoy, unit="%", formatted_value=f"{nom_yoy:+.2f}%", status="live",
+                        evidence=SourceEvidence(
+                            source_name="国家统计局现价GDP / 东方财富",
+                            source_url="https://data.eastmoney.com/cjsj/gdp.html", api_url=gdp_url,
+                            as_of=g_dt0 or g_period, fetched_at=fetched,
+                            formula="(当期现价累计GDP / 去年同期现价累计GDP - 1) × 100%（企业盈利名义增速核心锚，<5%制约盈利长牛）",
+                            raw_excerpt=f"{g_period}({g_base:,.1f}亿) vs {match_prev.get('TIME')}({prev_base:,.1f}亿) = {nom_yoy:+.2f}%",
+                        ),
+                    )
+    except Exception as exc:
+        warnings.append(f"GDP 实际/名义增速抓取失败: {exc}")
+
 
 def collect_all_framework_data(
     config: dict,
@@ -2138,30 +2836,33 @@ def collect_all_framework_data(
     dict[str, MetricPoint],
     list[str],
 ]:
-    """统一执行全框架六大维度 + 港股狙击开关 + 基准指数的实时数据采集。"""
+    """统一执行全框架六大维度 + 红利双雄 + 全进攻资产估值 + 港股狙击开关的实时数据采集。"""
     metrics: dict[str, MetricPoint] = {}
     warnings: list[str] = []
 
-    # 1) 核心基准指数快照 + 260日K线（腾讯+Yahoo，极速稳定）
+    # 1) 核心基准指数与红利/进攻标的快照 + 260日K线（腾讯+Yahoo，极速稳定）
     indices, klines_cache, idx_warns = collect_index_snapshots(config.get("indices") or [])
     warnings.extend(idx_warns)
 
     # 2) 估值锚与 3Y 滚动 ERP（CSIndex + 中债收益率 + 蛋卷）
-    _, danjuan_map, treasury_rows = collect_valuation_metrics(metrics, warnings)
+    cn10y_by_date, danjuan_map, treasury_rows = collect_valuation_metrics(metrics, warnings)
+
+    # 2b) 红利双雄(红利低波100/南方标普红利50)股息率 + 全进攻资产(A500/300/500/创业/科创/港股)历史估值分位
+    collect_dividend_and_offensive_metrics(metrics, cn10y_by_date, danjuan_map, storage, warnings)
 
     # Market and industry totals must cover the same five sessions.
     turnover = collect_turnover(metrics, warnings)
-    top_industries, margin_summary = collect_crowding_and_margin_metrics(metrics, turnover[0], warnings, turnover[1])
+    top_industries, margin_summary = collect_crowding_and_margin_metrics(metrics, turnover[0], warnings, turnover[1], storage)
     collect_sentiment_metrics(metrics, klines_cache, margin_summary, warnings, turnover)
 
     # 4) 国家队 6 大核心宽基 ETF 份额与净申赎
     ref_dates = [r[0] for r in (klines_cache.get("1.000300") or [])]
     etf_flows = collect_national_team_etf_metrics(metrics, ref_dates, storage, warnings)
 
-    # 5) 内外流动性 & 港股极值狙击开关
+    # 5) 内外流动性（含 LPR / 新增信贷）& 港股极值狙击开关
     collect_liquidity_and_hk_metrics(metrics, treasury_rows, danjuan_map, warnings)
 
-    # 6) 宏观基本面与盈利修正代理
+    # 6) 宏观基本面、盈利修正与名义/实际 GDP 增速
     collect_earnings_and_macro_metrics(metrics, warnings)
 
     return indices, etf_flows, top_industries, metrics, warnings

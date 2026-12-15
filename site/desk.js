@@ -46,7 +46,7 @@ function rotationDesk(view){
     const causes=macro.blocked&&macro.missing.length?"缺少 "+macro.missing.join("、")+"。暂停调整试算。":
       macro.veto.join("、")||(macro.limited?"资金初步企稳或盈利待确认，降低单次试算上限。":"仍须逐项核对价格与持仓。");
     top.replaceChildren(
-      h("div",{class:"dateline"},h("span",null,h("strong",null,"A股与港股 · 每日观察"),"　沪深300行情 ",marketDay||"待核对"),
+      h("div",{class:"dateline"},h("span",null,h("strong",null,"A股与港股 · 低β框架 V3.0"),"　沪深300行情 ",marketDay||"待核对"),
         h("span",null,fmtTime(view.data.generated_at)," 生成 · 每天 20:30 启动更新")),
       h("div",{class:"hero-grid"},h("div",{class:"lead"},
         h("span",{class:"flag"+(macro.caution?" caution":"")},summary?
@@ -75,7 +75,7 @@ function rotationDesk(view){
             [macro.margin<0&&"近 5 日融资不再减少",macro.flow<0&&"宽基份额停止净赎回",macro.top>=16&&"单行业占比降至 16% 以下",
              macro.tech>=36&&"泛科技占比降至 36% 以下",!macro.cheap&&!macro.verified&&"大盘估值或盈利至少一项通过",
              !macro.hkOK&&"恒生科技还需确认南向资金"].filter(Boolean).join("、")||"每季度复核一次偏差，届时重新检查风险与估值。"),
-          h("p",null,h("b",null,"本期限制　"),macro.veto.join("、")||"未触发额外限制。",macro.missing.length?"。待核对 "+macro.missing.join("、"):"",h("a",{href:"#macro-checks"},"　查原评分与来源 ↘")))));
+          h("p",null,h("b",null,"本期限制　"),macro.veto.join("、")||"未触发额外限制。",macro.missing.length?"。待核对 "+macro.missing.join("、"):"",h("a",{href:"#macro-checks"},"　查评分与来源 ↘")))));
   }
 
 
@@ -314,7 +314,7 @@ function rotationDesk(view){
     }
   });
   render();
-  root.append(picker,top,styles,position,correlation());
+  root.append(picker,top,strategyPanel(view),styles,position,correlation());
   function checkAge(){
     if(dayInChina()!==today || (!outdated&&Date.now()-Date.parse(view.data.generated_at)>36*36e5)){
       render();

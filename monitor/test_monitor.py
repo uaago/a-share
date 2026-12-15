@@ -26,12 +26,18 @@ from monitor.models import (
     SourceEvidence,
 )
 from monitor.news import NewsItem, classify_and_filter, normalize_headline
-from monitor.providers import compute_rolling_erp_stats
+from monitor.providers import (
+    compute_rolling_erp_stats,
+    compute_weighted_constituent_stats,
+    parse_eastmoney_jjcc_boxes,
+)
 from monitor.scoring import (
     evaluate_framework_report,
     evaluate_hk_sniper_switch,
     map_position_blueprint,
     score_bottom_card,
+    score_dividend_assets,
+    score_offensive_assets,
     score_top_card,
 )
 from monitor.storage import MonitorStorage
@@ -88,7 +94,7 @@ class FrameworkMonitorTests(unittest.TestCase):
         self.assertTrue(report.position_plan.checks["missing"])
         self.assertFalse(report.position_plan.checks["first"])
 
-    def test_single_concentration_warning_explains_low_risk_total(self):
+    def test_low_volume_concentration_does_not_trigger_rotation_alert(self):
         readings = {
             "sw1_top1_5d_share": 23.61, "sw1_tmt_5d_share": 41.98, "hot_mainline_ma250_bias": -11.94,
             "nt_flow_4w_yi": 1492.3, "margin_20d_chg_pct": -2.98, "ashare_turnover_250d_pct": 10,
@@ -106,8 +112,11 @@ class FrameworkMonitorTests(unittest.TestCase):
             )
 
         report = evaluate()
-        self.assertEqual(report.top_card.total_score, 5)
-        self.assertEqual(report.position_plan.regime_name, "风险警戒")
+        self.assertEqual(report.top_card.dimensions[0].score, 1)
+        self.assertEqual(report.position_plan.checks["alerts"], [])
+        metrics["ashare_turnover_250d_pct"].value = 65
+        report = evaluate()
+        self.assertEqual(report.top_card.dimensions[0].score, 3)
         self.assertEqual(report.position_plan.checks["alerts"], ["crowded"])
         self.assertEqual(report.position_plan.checks["trend"], "mixed")
         self.assertEqual(report.position_plan.checks["crowded_metrics"], ["sw1_top1_5d_share", "sw1_tmt_5d_share"])
@@ -117,7 +126,7 @@ class FrameworkMonitorTests(unittest.TestCase):
         metrics["sw1_tmt_5d_share"].status = "live"
         metrics["sw1_tmt_5d_share"].value = 40
         self.assertEqual(evaluate().position_plan.checks["alerts"], [])
-        self.assertEqual(evaluate().position_plan.regime_name, "观察")
+
 
     def test_rolling_erp_zscore_calculation(self):
         # 构造 30 个历史点，最后一点 PE 显著下降 -> ERP 明显升高 -> Z-Score > 1.5
@@ -164,29 +173,9 @@ class FrameworkMonitorTests(unittest.TestCase):
         t_calm = score_top_card(panic_metrics, [])
         self.assertGreaterEqual(b_panic.total_score, 11.0)
         plan = map_position_blueprint(b_panic, t_calm, panic_metrics)
-        self.assertEqual(plan.total_china_equity, "待核验")
-        panic_metrics["margin_20d_chg_pct"] = _mp("margin_20d_chg_pct", "crowding", "两融", -2)
-        indices = [IndexSnapshot("1." + code, code, code, "宽基", 110, 0, 0, ma20=100, ma60=105,
-                                 as_of="2026-11-26") for code in ("000300", "000985")]
-        def scenario():
-            return map_position_blueprint(score_bottom_card(panic_metrics), score_top_card(panic_metrics, indices),
-                                          panic_metrics, indices)
-
-        self.assertEqual(scenario().regime_name, "修复确认")
-        self.assertTrue(scenario().checks["second"])
-        panic_metrics["earnings_positive_rate"].note = "voluntary_small_sample"
-        self.assertEqual(scenario().regime_name, "低估试探")
-        self.assertTrue(scenario().checks["first"])
-        self.assertFalse(scenario().checks["second"])
-        for item in indices:
-            item.price = 90
-        self.assertEqual(scenario().regime_name, "风险警戒")
-        panic_metrics["margin_20d_chg_pct"].value = -10
-        self.assertEqual(scenario().regime_name, "风险收缩")
-        self.assertTrue(scenario().checks["defensive"])
-        self.assertFalse(scenario().checks["first"])
-        indices[0].as_of = "2026-11-25"
-        self.assertEqual(scenario().total_china_equity, "待核验")
+        self.assertIn("极度恐慌区", plan.regime_name)
+        self.assertEqual(plan.total_china_equity, "65% – 70%")
+        self.assertTrue(any("10Y 国债收益率" in r for r in plan.action_discipline))
 
         # 2) 中性震荡区（模拟手册 2026-11-26 基准状态）
         neutral_metrics = {
@@ -214,7 +203,8 @@ class FrameworkMonitorTests(unittest.TestCase):
         t_neu = score_top_card(neutral_metrics, [])
         self.assertEqual(b_neu.total_score, 6.0)
         plan_neu = map_position_blueprint(b_neu, t_neu, neutral_metrics)
-        self.assertEqual(plan_neu.total_china_equity, "待核验")
+        self.assertIn("中性震荡区", plan_neu.regime_name)
+        self.assertEqual(plan_neu.total_china_equity, "30% – 40%")
 
     def test_top_scorecard_2026_07_peak_and_ma20_resonance(self):
         # 复现手册 2026-07 大顶回测：T1=3 + T2=3 + T3=2 + T4=1.5 + T5=0 = 9.5/12 + 跌破MA20共振
@@ -240,19 +230,9 @@ class FrameworkMonitorTests(unittest.TestCase):
         b_peak = score_bottom_card(peak_metrics)
         self.assertEqual(t_peak.total_score, 9.5)
         self.assertTrue(t_peak.resonance_triggered)
-        self.assertEqual(map_position_blueprint(b_peak, t_peak, peak_metrics).total_china_equity, "待核验")
-        for key, value in (("hs300_dy", 2), ("hs300_erp", 4), ("margin_20d_chg_pct", 5)):
-            peak_metrics[key] = _mp(key, "valuation", key, value)
-        broken_300.ma60 = 4400
-        broken_300.as_of = "2026-07-01"
-        broad = IndexSnapshot("1.000985", "000985", "全指", "宽基", 110, 0, 0, ma20=100, ma60=95,
-                              as_of=broken_300.as_of)
-        plan = map_position_blueprint(b_peak, t_peak, peak_metrics, [broken_300, broad])
-        self.assertEqual(plan.regime_name, "风险警戒")
-        broad.price = 99
-        plan = map_position_blueprint(b_peak, t_peak, peak_metrics, [broken_300, broad])
-        self.assertEqual(plan.regime_name, "风险收缩")
-        self.assertEqual(plan.layer3_valuation_swing, "0%")
+        plan = map_position_blueprint(b_peak, t_peak, peak_metrics)
+        self.assertIn("泡沫清仓区", plan.regime_name)
+        self.assertIn("0%", plan.layer3_valuation_swing)
 
     def test_hk_sniper_switch(self):
         m_off = {
@@ -434,7 +414,6 @@ class FrameworkMonitorTests(unittest.TestCase):
 
     def test_daemon_tick_sends_once_on_scheduled_day_and_saves_json(self):
         config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        config["publish"]["enabled"] = False  # 测试绝不触碰真实的 Pages 仓库
         mail_cfg = MailConfig("smtp.qq.com", 465, "u@qq.com", "code", "to@qq.com")
         thu_slot = datetime(2026, 11, 26, 20, 35, tzinfo=LOCAL_TZ)
         fake_metrics = {"csi_all_pe": _mp("csi_all_pe", "valuation", "全指PE", 18.3)}
@@ -469,6 +448,179 @@ class FrameworkMonitorTests(unittest.TestCase):
                 self.assertEqual(send.call_count, 2)
             finally:
                 storage.close()
+
+    def test_t1_frozen_low_volume_no_false_red_alert(self):
+        # 缩量地量(成交分位10%) + 科技主线在年线下方(-12%)，单行业19.6%应降格为1.0分黄灯，不误报3.0分红灯
+        cold_metrics = {
+            "sw1_top1_5d_share": _mp("sw1_top1_5d_share", "crowding", "单行业占比", 19.6),
+            "sw1_tmt_5d_share": _mp("sw1_tmt_5d_share", "crowding", "TMT占比", 38.6),
+            "hot_mainline_ma250_bias": _mp("hot_mainline_ma250_bias", "crowding", "主线乖离", -12.0),
+            "ashare_turnover_250d_pct": _mp("ashare_turnover_250d_pct", "sentiment", "成交分位", 10.0),
+            "sentiment_index": _mp("sentiment_index", "sentiment", "情绪", -0.5),
+            "nt_flow_4w_yi": _mp("nt_flow_4w_yi", "national_team", "4周净申赎", 1400.0),
+        }
+        t_cold = score_top_card(cold_metrics, [])
+        t1 = next(d for d in t_cold.dimensions if d.code == "T1")
+        self.assertEqual(t1.score, 1.0)
+        self.assertEqual(t1.light, "yellow")
+
+        # 若处于放量/高位(+22%乖离)同样19.6%则必须亮3.0分红灯
+        hot_metrics = dict(cold_metrics)
+        hot_metrics["hot_mainline_ma250_bias"] = _mp("hot_mainline_ma250_bias", "crowding", "主线乖离", 22.0)
+        hot_metrics["ashare_turnover_250d_pct"] = _mp("ashare_turnover_250d_pct", "sentiment", "成交分位", 72.0)
+        t_hot = score_top_card(hot_metrics, [])
+        t1_hot = next(d for d in t_hot.dimensions if d.code == "T1")
+        self.assertEqual(t1_hot.score, 3.0)
+        self.assertEqual(t1_hot.light, "red")
+
+    def test_dividend_core_scoring_zones(self):
+        # 黄金建仓区 vs 低息拥挤撤退区
+        m_high = {
+            "cn10y_yield": _mp("cn10y_yield", "valuation", "10Y国债", 1.50),
+            "div100_dy": _mp("div100_dy", "dividend_core", "红利低波100股息", 5.80),
+            "sp_div50_dy": _mp("sp_div50_dy", "dividend_core", "标普红利50股息", 3.20),
+        }
+        cards = score_dividend_assets(m_high, [])
+        c100 = next(c for c in cards if c.code == "930955")
+        c50 = next(c for c in cards if c.code == "515450")
+        self.assertEqual(c100.light, "green")
+        self.assertIn("高息黄金建仓区", c100.zone_label)
+        self.assertGreaterEqual(c100.score, 8.0)
+        self.assertEqual(c50.light, "red")
+        self.assertIn("低息拥挤撤退区", c50.zone_label)
+
+    def test_515450_constituent_parser_and_weighted_dy(self):
+        sample_html = (
+            "<div class='box'><label class='left'>515450 2026年2季度股票投资明细</label>"
+            "<table><tr><th>序号</th><th>股票代码</th><th>股票名称</th><th>占净值比例</th></tr>"
+            "<tr><td>1</td><td>000651</td><td>格力电器</td><td>60.00%</td></tr>"
+            "<tr><td>2</td><td>601088</td><td>中国神华</td><td>40.00%</td></tr></table></div></div>"
+        )
+        boxes = parse_eastmoney_jjcc_boxes(sample_html)
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(len(boxes[0][1]), 2)
+        quotes = {
+            "000651": {"name": "格力电器", "price": 40.0, "pe_ttm": 10.0, "pb": 1.5, "dy": 7.0},
+            "601088": {"name": "中国神华", "price": 48.0, "pe_ttm": 20.0, "pb": 2.0, "dy": 4.0},
+        }
+        stats = compute_weighted_constituent_stats(boxes[0][1], quotes)
+        self.assertIsNotNone(stats)
+        self.assertAlmostEqual(stats["dy"], 5.80, places=2)  # 0.6*7 + 0.4*4 = 5.8
+        self.assertAlmostEqual(stats["pe"], 12.50, places=2)  # 100 / (60/10 + 40/20) = 12.5
+        self.assertEqual(stats["coverage_pct"], 100.0)
+
+    def test_offensive_matrix_a500_star50_trap_and_exit_ladder(self):
+        metrics = {
+            "cn10y_yield": _mp("cn10y_yield", "valuation", "10Y国债", 1.51),
+            "csi_all_pe": _mp("csi_all_pe", "valuation", "全指PE", 15.8),
+            "hs300_dy": _mp("hs300_dy", "valuation", "300股息", 3.4),
+            "hs300_erp": _mp("hs300_erp", "valuation", "300 ERP", 6.8),
+            "hs300_pe": _mp("hs300_pe", "valuation", "300 PE", 12.0),
+            "hs300_pe_pct": _mp("hs300_pe_pct", "offensive_val", "300 PE%", 22.0),
+            "hs300_pb": _mp("hs300_pb", "offensive_val", "300 PB", 1.2),
+            "hs300_pb_pct": _mp("hs300_pb_pct", "offensive_val", "300 PB%", 18.0),
+            "csi_a500_pe_ttm": _mp("csi_a500_pe_ttm", "offensive_val", "A500 PE", 12.5),
+            "csi_a500_pe_hist_pct": _mp("csi_a500_pe_hist_pct", "offensive_val", "A500 PE%", 15.0),
+            "csi_a500_erp": _mp("csi_a500_erp", "offensive_val", "A500 ERP", 6.5),
+            # 科创50: PE分位低但PB分位近90% -> 必须触发防陷阱红灯！
+            "star50_pe": _mp("star50_pe", "offensive_val", "科创50 PE", 43.9),
+            "star50_pe_pct": _mp("star50_pe_pct", "offensive_val", "科创50 PE%", 25.7),
+            "star50_pb": _mp("star50_pb", "offensive_val", "科创50 PB", 7.6),
+            "star50_pb_pct": _mp("star50_pb_pct", "offensive_val", "科创50 PB%", 89.9),
+            "nt_flow_4w_yi": _mp("nt_flow_4w_yi", "national_team", "4周净申赎", 900.0),
+            "sentiment_index": _mp("sentiment_index", "sentiment", "情绪", -0.9),
+            "sw1_top1_5d_share": _mp("sw1_top1_5d_share", "crowding", "单行业", 9.5),
+            "sw1_tmt_5d_share": _mp("sw1_tmt_5d_share", "crowding", "TMT", 24.0),
+            "hot_mainline_ma250_bias": _mp("hot_mainline_ma250_bias", "crowding", "乖离", -8.0),
+            "us10y_yield": _mp("us10y_yield", "liquidity", "美债", 3.9),
+            "brent_oil": _mp("brent_oil", "liquidity", "原油", 72.0),
+            "m1_m2_scissors": _mp("m1_m2_scissors", "liquidity", "M1-M2", -0.5),
+            "lpr_1y": _mp("lpr_1y", "liquidity", "LPR1Y", 3.0),
+            "pmi_mfg": _mp("pmi_mfg", "earnings", "PMI", 50.6),
+            "retail_yoy": _mp("retail_yoy", "earnings", "社零", 5.1),
+            "earnings_positive_rate": _mp("earnings_positive_rate", "earnings", "预喜率", 62.0),
+            "gdp_nominal_yoy": _mp("gdp_nominal_yoy", "earnings", "名义GDP", 5.8),
+        }
+        b = score_bottom_card(metrics)
+        t = score_top_card(metrics, [])
+        cards = score_offensive_assets(metrics, [], b, t)
+        a500 = next(c for c in cards if c.code == "000510")
+        star50 = next(c for c in cards if c.code == "000688")
+        self.assertEqual(a500.light, "green")
+        self.assertIn("熊市黄金布局", a500.stage_label)
+        self.assertGreaterEqual(a500.total_buy_score, 7.5)
+        self.assertEqual(star50.light, "red")
+        self.assertIn("PE/PB严重背离", star50.rationale)
+
+        # 初热撤退①档验证（逃顶5.5-6.4即触发无KPI提前兑现）
+        mild_top = score_top_card(
+            {
+                "sw1_top1_5d_share": _mp("sw1_top1_5d_share", "crowding", "单行业", 16.0),
+                "sw1_tmt_5d_share": _mp("sw1_tmt_5d_share", "crowding", "TMT", 35.0),
+                "hot_mainline_ma250_bias": _mp("hot_mainline_ma250_bias", "crowding", "乖离", 28.0),
+                "nt_flow_4w_yi": _mp("nt_flow_4w_yi", "national_team", "4周净申赎", -200.0),
+                "csi_all_pe": _mp("csi_all_pe", "valuation", "全指PE", 19.6),
+                "hs300_erp_3y_pct": _mp("hs300_erp_3y_pct", "valuation", "ERP分位", 30.0),
+                "us10y_yield": _mp("us10y_yield", "liquidity", "美债", 4.6),
+                "brent_oil": _mp("brent_oil", "liquidity", "原油", 86.0),
+                "ashare_turnover_250d_pct": _mp("ashare_turnover_250d_pct", "sentiment", "成交分位", 80.0),
+                "sentiment_index": _mp("sentiment_index", "sentiment", "情绪", 0.55),
+            },
+            [],
+        )
+        self.assertEqual(mild_top.total_score, 6.0)
+        plan_tp = map_position_blueprint(score_bottom_card({}), mild_top, {"csi_all_pe": _mp("csi_all_pe", "valuation", "PE", 19.6)})
+        self.assertIn("初热止盈区", plan_tp.regime_name)
+        self.assertIn("①档", plan_tp.exit_ladder_stage)
+
+    def test_storage_dividend_and_industry_5d_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = MonitorStorage(Path(tmp) / "state.db")
+            try:
+                storage.save_dividend_yield("2026-12-13", "930955", 4.75, 3.24, 8.55)
+                storage.save_dividend_yield("2026-12-14", "930955", 4.71, 3.20, 8.60)
+                hist = storage.get_dividend_yield_history("930955")
+                self.assertEqual(len(hist), 2)
+                self.assertAlmostEqual(hist[-1][1], 4.71)
+
+                for dt, sh in (("2026-12-11", 16.0), ("2026-12-12", 18.0), ("2026-12-14", 20.0)):
+                    storage.save_industry_shares(dt, [("BK1201", "电子", sh, 1500.0)])
+                avg_map, days = storage.get_industry_5d_avg_shares(min_days=3)
+                self.assertEqual(days, 3)
+                self.assertAlmostEqual(avg_map["BK1201"], 18.0, places=2)
+                sessions = ["2026-12-11", "2026-12-12", "2026-12-14", "2026-12-15", "2026-12-16"]
+                self.assertFalse(storage.get_industry_5d_avg_shares(sessions=sessions)[0])
+                for day in sessions[-2:]:
+                    storage.save_industry_shares(day, [("BK1201", "电子", 18, 100), ("BK1202", "通信", 8, 100)])
+                self.assertEqual(storage.get_industry_5d_avg_shares(sessions=sessions)[0], {"BK1201": 18})
+                self.assertFalse(storage.get_industry_5d_avg_shares(sessions=sessions[1:] + ["2026-12-17"])[0])
+            finally:
+                storage.close()
+
+    def test_email_v3_renders_dividend_and_offensive_sections(self):
+        now = datetime(2026, 12, 15, 20, 30, tzinfo=LOCAL_TZ)
+        metrics = {
+            "cn10y_yield": _mp("cn10y_yield", "valuation", "10Y国债", 1.51, "1.51%"),
+            "div100_dy": _mp("div100_dy", "dividend_core", "红利低波100股息率", 4.71, "4.71%"),
+            "sp_div50_dy": _mp("sp_div50_dy", "dividend_core", "南方标普红利50股息率", 4.62, "4.62%"),
+            "csi_a500_pe_ttm": _mp("csi_a500_pe_ttm", "offensive_val", "中证A500 PE", 14.46, "14.46x"),
+            "csi_a500_pe_hist_pct": _mp("csi_a500_pe_hist_pct", "offensive_val", "中证A500 PE分位", 47.5, "47.5%"),
+        }
+        for point in metrics.values():
+            point.evidence.as_of = now.date().isoformat()
+        report = evaluate_framework_report(
+            generated_at=now, trigger_label="V3测试", indices=[], etf_flows=[], top_industries=[],
+            metrics=metrics, policy_news=[], institution_news=[], warnings=[],
+        )
+        subj, html_body, text_body = build_framework_email(report)
+        self.assertIn("红利均息 4.67%", subj)
+        self.assertIn("红利低波100", html_body)
+        self.assertIn("南方标普红利50", html_body)
+        self.assertIn("中证A500", html_body)
+        self.assertIn("进攻资产多维统一评估矩阵", html_body)
+        self.assertIn("红利低波100", text_body)
+        self.assertIn("南方标普红利50", text_body)
+        self.assertIn("中证A500", text_body)
 
 
 if __name__ == "__main__":

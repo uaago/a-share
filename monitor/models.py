@@ -1,4 +1,4 @@
-"""低β时代中国权益投资框架监测系统核心数据模型（全指标附带可验证数据源溯源）。"""
+"""低β时代个人投资者“无KPI·买低卖高”中国权益框架 V3.0 核心数据模型（全指标可验证溯源）。"""
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -13,7 +13,7 @@ class SourceEvidence:
     source_name: str  # 权威机构或公开数据平台名称
     source_url: str  # 面向人类浏览器打开核验的网页链接
     api_url: str = ""  # 程序实际请求的原始接口 URL（便于 curl / 审计复现）
-    as_of: str = ""  # 数据所属交易日或报告期（如 2026-11-25 / 2026年10月）
+    as_of: str = ""  # 数据所属交易日或报告期（如 2026-12-14 / 2026年11月）
     fetched_at: str = ""  # 实际抓取时间（北京时间 YYYY-MM-DD HH:MM:SS）
     formula: str = ""  # 计算口径与代理说明
     raw_excerpt: str = ""  # 关键原始读数摘要
@@ -24,7 +24,7 @@ class MetricPoint:
     """带完整溯源、状态与格式化输出的单指标观测值。"""
 
     metric_id: str
-    category: str  # valuation / crowding / national_team / sentiment / liquidity / earnings / hk_switch
+    category: str  # dividend_core / offensive_val / valuation / crowding / national_team / sentiment / liquidity / earnings / hk_switch
     name: str
     value: float | None
     unit: str = ""
@@ -47,7 +47,7 @@ class IndexSnapshot:
     secid: str
     code: str
     name: str
-    group: str  # A股宽基 / 红利低波 / 港股风向 / 全球与商品
+    group: str
     price: float
     change_pct: float
     change_val: float
@@ -134,18 +134,71 @@ class ScorecardResult:
 
 
 @dataclass
+class DividendAssetScore:
+    """红利压舱石专属监测卡（红利低波100 / 南方标普红利50 —— 以股息率与硬利差为核心锚）。"""
+
+    code: str  # 930955 / 515450
+    name: str
+    etf_code: str  # 515100 / 515450
+    dividend_yield: float | None
+    dy_basis: str
+    spread_vs_cn10y: float | None
+    pe: float | None
+    pb: float | None
+    pe_5y_pct: float | None
+    bias_ma250_pct: float | None
+    score: float  # 0~10 股息性价比得分
+    light: str  # green / yellow / red / neutral
+    zone_label: str  # 高息黄金建仓 / 舒适持有定投 / 偏贵停买警戒 / 低息拥挤撤退
+    suggested_action: str
+    capacity_warning: str  # 防“大资金拥挤把6%买成2%”的容量拥挤预警
+    metric_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OffensiveAssetScore:
+    """进攻资产多维统一评估卡（中证A500 主攻 + 沪深300/中证500/创业板/科创50/恒指/恒科）。"""
+
+    code: str
+    name: str
+    asset_tier: str  # 核心宽基(主攻) / 核心宽基 / 中盘弹性 / 成长弹性 / 硬科技弹性 / 港股弹性
+    pe: float | None
+    pe_pct: float | None
+    pb: float | None
+    pb_pct: float | None
+    erp: float | None
+    roe: float | None
+    bias_ma250_pct: float | None
+    below_ma20: bool | None
+    valuation_score: float  # 0~3.5 历史估值分位与赔率
+    earnings_score: float  # 0~2.5 企业盈利改善度 + ROE质量
+    macro_liquidity_score: float  # 0~2.5 宏观政策与内外流动性
+    crowding_safety_score: float  # 0~1.5 情绪出清/低拥挤安全边际
+    total_buy_score: float  # 0~10 熊市左侧布局吸引力总分
+    exit_pressure: float  # 0~10 牛市分批撤退压力（独立防追高、不怕卖飞）
+    light: str  # green / yellow / red / neutral
+    stage_label: str  # 熊市黄金布局 / 左侧试探定投 / 中性守子弹 / 牛市撤退①档 / 牛市清仓②档
+    action_plan: str
+    rationale: str
+    metric_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
 class PositionBlueprint:
-    """四层哑铃+赔率动态仓位映射结果。"""
+    """四层“哑铃 + 周期进攻”动态仓位映射结果（强化无KPI个人优势：熊市布局、牛市分批撤退）。"""
 
     regime_name: str
     regime_badge: str
     regime_color: str
     trigger_reason: str
-    layer1_safe_bond: str  # 第一层：安全垫短债/货基
-    layer2_dividend: str  # 第二层：高FCF红利底仓
-    layer3_valuation_swing: str  # 第三层：中资股估值赔率波段仓
-    layer4_global_satellite: str  # 第四层：全球分散与抗通胀卫星
+    layer1_safe_bond: str  # 第一层：安全垫短债/货基（熊市待命子弹）
+    layer2_dividend: str  # 第二层：红利低波100 + 南方标普红利50（按股息率独立调节）
+    layer3_valuation_swing: str  # 第三层：周期进攻仓（中证A500为主攻，牛市机械分批撤至0%）
+    layer4_global_satellite: str  # 第四层：全球复利与抗通胀卫星
     total_china_equity: str  # 中资总权益 = 第二层 + 第三层
+    exit_ladder_stage: str = "未触发撤退（按熊市/中性纪律执行）"
+    dividend_core_guidance: str = ""
+    offensive_core_guidance: str = ""
     action_discipline: list[str] = field(default_factory=list)
     checks: dict = field(default_factory=dict)
 
@@ -183,7 +236,7 @@ class FrameworkReport:
     """一次完整框架巡检与打分的汇总报告。"""
 
     generated_at: datetime
-    trigger_label: str  # 例如：首次部署汇总打分 / 周一例行打分 / 周四例行打分 / 周日复盘打分
+    trigger_label: str
     bottom_card: ScorecardResult
     top_card: ScorecardResult
     position_plan: PositionBlueprint
@@ -193,6 +246,8 @@ class FrameworkReport:
     top_industries: list[IndustryShareItem]
     metrics: dict[str, MetricPoint]
     paradigm_checks: list[ParadigmCheckItem]
+    dividend_cards: list[DividendAssetScore] = field(default_factory=list)
+    offensive_cards: list[OffensiveAssetScore] = field(default_factory=list)
     policy_news: list = field(default_factory=list)
     institution_news: list = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)

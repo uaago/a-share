@@ -1,5 +1,6 @@
 .env
 .env.*
+!/.env.example
 __pycache__/
 *.pyc
 *.db
@@ -9,4 +10,5 @@ __pycache__/
 /preview_site/
 /nightly_site/
 个人组合*.json
+个人组合*.html
 portfolio-private*.json

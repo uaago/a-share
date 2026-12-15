@@ -26,8 +26,8 @@ SCHEMA_VERSION = 1
 
 # 评分卡阈值（与邮件抬头保持一致），页面标尺据此画出刻度线
 CARD_THRESHOLDS = {
-    "bottom": [{"value": 8.5, "label": "机会复核"}],
-    "top": [{"value": 6.5, "label": "预警"}, {"value": 8.5, "label": "高风险"}],
+    "bottom": [{"value": 8.0, "label": "机会复核"}],
+    "top": [{"value": 5.5, "label": "初热"}, {"value": 6.5, "label": "减半"}, {"value": 8.0, "label": "清仓"}],
 }
 
 
@@ -140,6 +140,10 @@ def build_site_payload(
 
     payload = {
         "schema": SCHEMA_VERSION,
+        "strategy_version": "3.0",
+        "exit_ladder_stage": p.exit_ladder_stage,
+        "dividend_cards": [asdict(card) for card in report.dividend_cards],
+        "offensive_cards": [asdict(card) for card in report.offensive_cards],
         "generated_at": report.generated_at,
         "trigger_label": report.trigger_label,
         "regime": {
@@ -156,9 +160,9 @@ def build_site_payload(
                 {"key": "safe_bond", "name": "安全垫与待命子弹", "weight": p.layer1_safe_bond,
                  "tools": "中短久期利率债/政金债ETF、同业存单、货基（长债≤债仓20%）"},
                 {"key": "dividend", "name": "高FCF红利压舱石", "weight": p.layer2_dividend,
-                 "tools": "A股/港股通红利低波、银行/保险高股息、央国企高FCF指数"},
+                 "tools": "红利低波100 / 南方标普红利50"},
                 {"key": "swing", "name": "中资股估值赔率波段仓", "weight": p.layer3_valuation_swing,
-                 "tools": "主攻沪深300 / 中证A500 ETF；绝不追高拥挤单票与微盘"},
+                 "tools": "以中证A500为核心，另列六项进攻资产"},
                 {"key": "global", "name": "全球分散与抗通胀卫星", "weight": p.layer4_global_satellite,
                  "tools": "低溢价(≤2%)标普500/发达市场场外定投 + 黄金ETF(≤5%)"},
             ],
