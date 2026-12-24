@@ -798,7 +798,8 @@ async function main(){
     const view=viewFor(data);
     document.title="配置复盘簿 V3.1 · 业绩优先 · A股与港股";
     const chapters=[];
-    if(data.demo||view.stale) chapters.push(h("div",{class:"ribbon",role:"status"},data.demo?"这是演示数据，不反映真实市场。":"本期时间异常或超过36小时没有更新，仅展示历史判断。"));
+    if(data.demo||view.stale) chapters.push(h("div",{class:"ribbon",role:"status"},data.demo?"这是演示数据，不反映真实市场。":
+      Date.now()-Date.parse(data.generated_at)>36*36e5?"周报已生成超过 36 小时，仍可查看财报和评分，组合试算暂停。":"快照时间异常，组合试算暂停。"));
     chapters.push(rotationDesk(view),evidence(view),
       h("section",{class:"wrap",id:"details"},h("h2",null,"展开查看完整资料"),
         drawer("macro-checks","宏观风险与机会评分","估值、盈利与风险参与轮动",scorecards(view)),

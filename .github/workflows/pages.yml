@@ -1,13 +1,15 @@
-name: A 股看板每日更新
+name: A 股看板每周更新
 
 on:
   schedule:
-    - cron: '30 12 * * *'
+    # 每周五北京时间 20:30（UTC 12:30）
+    - cron: '30 12 * * 5'
   workflow_dispatch:
   push:
     branches: [main]
     paths:
       - site/data/latest.json
+      - .github/workflows/pages.yml
 
 permissions:
   contents: read
@@ -25,6 +27,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -36,12 +39,29 @@ jobs:
             nightly_site/data/archive
           key: monitor-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: monitor-v1-
-      - name: Publish a locally collected snapshot
-        if: github.event_name == 'push'
-        run: python -m monitor.pages --snapshot
-      - name: Refresh from public data sources
-        if: github.event_name != 'push'
-        run: python -m monitor.pages
+      - name: Build dashboard and retry failed data collection
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # 推送本地快照时直接构建。调整工作流时也验证一次联网采集。
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            snapshot=$(git diff --name-only "$BEFORE" HEAD -- site/data/latest.json)
+            if [[ -n "$snapshot" ]]; then
+              exec python -m monitor.pages --snapshot
+            fi
+          fi
+          for delay in 0 120 300; do
+            if (( delay > 0 )); then
+              echo "::warning::采集或校验失败，等待 ${delay} 秒后重试"
+              sleep "$delay"
+            fi
+            if python -m monitor.pages; then
+              exit 0
+            fi
+          done
+          echo "::error::三次更新均失败，保留上次发布的看板"
+          exit 1
       - uses: actions/upload-pages-artifact@v4
         with:
           path: nightly_site

@@ -100,7 +100,9 @@ def main(argv=None):
     if args.snapshot:
         payload = snapshot
     else:
-        label = "GitHub 每日更新" if os.environ.get("GITHUB_ACTIONS") == "true" else "本地更新"
+        label = "GitHub 每周更新" if os.environ.get("GITHUB_EVENT_NAME") == "schedule" else (
+            "GitHub 按需更新" if os.environ.get("GITHUB_ACTIONS") == "true" else "本地更新"
+        )
         # 先在临时目录构建，避免估值采集失败时覆盖可用看板。
         with TemporaryDirectory() as tmp:
             result = run_monitor(["--nightly-update", tmp, "--no-publish", "--label", label])

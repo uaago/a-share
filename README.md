@@ -1,6 +1,6 @@
 # 配置复盘簿 V3.1 · 低β时代的 A 股与港股
 
-**[打开每日看板](https://uaago.github.io/a-share/)** · [基本面](https://uaago.github.io/a-share/#fundamentals) · [评分权重](https://uaago.github.io/a-share/#strategy) · [策略手册](STRATEGY_V3.md) · [发布记录](https://github.com/uaago/a-share/actions/workflows/pages.yml) · [公开快照](https://uaago.github.io/a-share/data/latest.json)
+**[打开每周看板](https://uaago.github.io/a-share/)** · [基本面](https://uaago.github.io/a-share/#fundamentals) · [评分权重](https://uaago.github.io/a-share/#strategy) · [策略手册](STRATEGY_V3.md) · [发布记录](https://github.com/uaago/a-share/actions/workflows/pages.yml) · [公开快照](https://uaago.github.io/a-share/data/latest.json)
 
 V3 把红利股息率、进攻资产评分和全市场风险放在同一页。先用公开行情比较资产，再按自己的目标做季度复盘。页面不连接证券账户，不自动下单。策略手册记录模型假设和研究阈值，历史表现与收益没有保证。
 
@@ -42,12 +42,13 @@ git commit --only -m "Refresh V3 dashboard" -- site/data/latest.json
 git push origin main
 ```
 
-3. 仓库使用 GitHub Actions 发布 Pages。推送 `site/data/latest.json` 后，工作流用该快照构建站点。原有的北京时间每日 20:30 更新和 [Run workflow 手动更新](https://github.com/uaago/a-share/actions/workflows/pages.yml) 继续联网采集，电脑关机也能执行。云端采集只部署站点，不向仓库回写。网页日期可能比仓库快照新。
-4. 沪深300或中证全指缺失、没有有效实时指标、五项风格估值全部不可用时，采集流程不会替换已生成的看板。单项缺失会单独标明。历史分数沿用当日版本，云端历史依靠 Actions 缓存及公开快照保留。
+3. GitHub Actions 计划于**北京时间每周五 20:30** 联网采集，电脑关机也能执行。任务排队可能推迟实际生成时间。可在[更新记录](https://github.com/uaago/a-share/actions/workflows/pages.yml)中查看状态或用 Run workflow 补跑。采集或校验失败时，分别等待 2 分钟、5 分钟重试，最多尝试三次。全部失败则保留上次发布的看板。
+4. 推送 `site/data/latest.json` 后直接发布本地快照。修改发布工作流且未推送新快照时，会联网采集一次。云端采集只部署站点，不向仓库回写。网页日期可能比仓库快照新。
+5. 沪深300或中证全指缺失、没有有效实时指标、五项风格估值全部不可用时，采集流程不会替换已生成的看板。单项缺失会单独标明。历史分数沿用当日版本，云端历史依靠 Actions 缓存及公开快照保留。
 
 **隐私**。只发布源码、模板和公开行情。请将个人组合文件保存在仓库和站点目录外。`.env`、`data/`、`logs/`、`preview_site/`、`nightly_site/` 都在忽略列表中。网站导入的持仓只在浏览器中处理。可选邮件和测试说明见 [监控程序](monitor/README.md)。
 
-## 每日看板
+## 每周看板
 
 1. **今日判断**显示哪些风格同时偏低且回落较多，哪些偏高且短期涨得快。整体数据缺项会暂停金额试算，仍可看有效的单项读数。
 2. **风格价格**分别看科创50、恒生科技、中证A500、红利低波100和标普中国A股大盘红利低波50。防御单列 7–10 年国开债，利率上升可能使基金净值下跌。现金与活期类储备独立保留。

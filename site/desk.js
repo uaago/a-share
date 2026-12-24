@@ -26,9 +26,9 @@ function rotationDesk(view){
     const additions=rows.filter(row=>row.side==="add");
     const trims=rows.filter(row=>row.side==="trim");
     const action=summary?plan(summary,rows,macro):null;
-    const title=outdated?"等市场数据更新":action?.title||
+    const title=outdated?"查看上期数据":action?.title||
       (macro.blocked?"组合试算暂缓":macro.caution?"暂缓新增权益":additions.length?"复核低估与低配":trims.length?"复核高估与超配":"本期先观察");
-    const verdict=outdated?"仅展示历史读数，请查看更新记录。":[
+    const verdict=outdated?"本期快照仅供复盘，组合试算已暂停。":[
       cheap.length?groupsText(cheap)+"的估值处于自身历史低位。":"暂无确认低估的风格。",
       rich.length?groupsText(rich)+"处于历史高位。":"",
       trims.length?"到期只复核超配部分。":additions.length?"到期后再检查现金和目标。":"目前没有通过全部条件的权益调整项。"].join("");
@@ -47,7 +47,8 @@ function rotationDesk(view){
       macro.veto.join("、")||(macro.limited?"资金初步企稳或盈利待确认，降低单次试算上限。":"仍须逐项核对价格与持仓。");
     top.replaceChildren(
       h("div",{class:"dateline"},h("span",null,h("i",{class:"live-dot","aria-hidden":"true"}),h("strong",null,"A股与港股 · 低β框架 V3.1 业绩优先"),"　",h("time",null,"沪深300行情 ",marketDay||"待核对")),
-        h("span",null,fmtTime(view.data.generated_at)," 生成 · 每天 20:30 启动更新")),
+        h("span",null,fmtTime(view.data.generated_at)," 生成 · 北京时间每周五 20:30 计划更新　",
+          link("更新记录 ↗","https://github.com/uaago/a-share/actions/workflows/pages.yml"))),
       financialStrip(view),
       h("div",{class:"hero-grid"},h("div",{class:"lead"},
         h("span",{class:"flag"+(macro.caution?" caution":"")},summary?
@@ -142,7 +143,7 @@ function rotationDesk(view){
       h("div",{class:"panel style-list"},cards,
         h("div",{class:"nav-row bond-line"},h("div",null,h("b",null,names.bond),caption("防御 · ",link(bond.code||"基金",bond.nav_source))),spark(bond),
           h("div",null,bond.why,caption(bond.nav_date||"待更新"," · 距高点 ",pct(bond.drawdown)," · 近20期 ",sg(bond.gain,2,"%"))))),
-      caption(book&&"市值取自 "+book.asOf+" 的本机快照。","每晚更新公开数据。股债利差单位为百分点。点击各行下方查看交叉核对。"),
+      caption(book&&"市值取自 "+book.asOf+" 的本机快照。","每周更新公开数据。股债利差单位为百分点。点击各行下方查看交叉核对。"),
       drawer("rules","轮动规则与局限","研究假设，尚未完整回测",
         h("div",{class:"logic"},
           h("p",null,h("b",null,"自身历史　"),"市盈率、股债利差和跨风格比值在近三年取每周最后一个共同有效观察值，至少 90 周、跨 660 天。市盈率 ≤20 分位且市净率 ≤35 分位，盈利收益率比国债高且利差 ≥65 分位，才可能低估。红利还须股息率 ≥70 分位且高于国债。五年市盈率或市净率 ≥80 分位、红利股息率 ≤20 分位时排除低估。"),
