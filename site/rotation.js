@@ -58,7 +58,9 @@ const Rotation = (() => {
         typeof entry.source==="string"&&entry.source.trim()&&entry.source.length<=48,"外部判断需填写来源、估值日和结论，或整组留空。");
       reviews[key]={day:entry.day,label:entry.label,source:entry.source.trim()};
     }
-    return {version:1,reviews,asOf:input.asOf,review:input.review,months:input.months,targets,floor:input.floor??null,retain:input.retain,positions,sp};
+    requireValue(input.pending==null || typeof input.pending==="boolean","请核对在途交易状态。");
+    return {version:1,reviews,asOf:input.asOf,review:input.review,months:input.months,targets,floor:input.floor??null,retain:input.retain,positions,sp,
+      ...(input.pending ? {pending:true} : {})};
   }
   function summarize(book,today){
     const amounts=Object.fromEntries(Object.keys(names).map(key=>[key,0]));

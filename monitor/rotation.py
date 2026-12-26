@@ -44,9 +44,15 @@ def summarize_returns(returns):
     if not returns:
         return {}
     levels = [100.0]
-    for interval in sorted(returns):
+    intervals = sorted(returns)
+    for interval in intervals:
         levels.append(levels[-1] * (1 + returns[interval] / 100))
     result = {"nav_date": max(returns)[1], "count": len(returns)}
+    # Keep exact session dates for holidays and for comparisons across funds.
+    result["dates"] = [intervals[0][0], *(end for _, end in intervals)]
+    result["levels"] = [round(level, 6) for level in levels]
+    if len(returns) >= 5:
+        result["gain_5"] = round((levels[-1] / levels[-6] - 1) * 100, 3)
     if len(returns) >= 20:
         result["gain"] = round((levels[-1] / levels[-21] - 1) * 100, 3)
     if len(returns) == 120:

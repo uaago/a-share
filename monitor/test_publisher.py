@@ -12,7 +12,7 @@ from unittest import mock
 from monitor.app import NightlyUpdateError, main, run_framework_report
 from monitor.mailer import MailConfig, build_framework_email
 from monitor.models import LOCAL_TZ, IndexSnapshot, MetricPoint, SourceEvidence
-from monitor.pages import main as pages_main, publish_snapshot, seed_history, validate, write_offline
+from monitor.pages import main as pages_main, publish_snapshot, seed_history, validate, weekly_snapshot, write_offline
 from monitor.publisher import (
     PublishError, build_site_payload, publish_report, resolve_publish_dirs, write_site_files,
 )
@@ -113,6 +113,15 @@ class PublisherTests(unittest.TestCase):
         payload["indices"] = [item for item in payload["indices"] if item["code"] != "000985"]
         with self.assertRaises(ValueError):
             validate(payload)
+
+    def test_portable_dashboard_needs_no_scorecards_or_personal_data(self):
+        payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+        data = weekly_snapshot({**payload, "positions": [{"name": "private"}]})
+        validate(data)
+        self.assertEqual(data["rotation"], payload["rotation"])
+        for key in ("cards", "offensive_cards", "dividend_cards", "history", "positions"):
+            self.assertNotIn(key, data)
+        self.assertNotIn("weights", data["fundamentals"])
 
     def test_pages_checks_both_versions_of_asset_cards(self):
         payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))

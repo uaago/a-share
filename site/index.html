@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>配置复盘簿 V3.1 · 业绩优先 · A股与港股</title>
 <meta name="referrer" content="no-referrer">
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%230b6b59'/%3E%3Cpath d='M8 27V16m6 11v-8m6 8V14m6 13v-5' stroke='%23eefbf6' stroke-width='3.2' stroke-linecap='round'/%3E%3Ccircle cx='26' cy='10' r='3.8' fill='%23f2c97d'/%3E%3C/svg%3E">
+<title>配置复盘簿 · 基金周报</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230e5555'/%3E%3Cpath d='M7 23V11l6-3v15m4 0V13l8-4v14' fill='%23e6fff5'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="dashboard.css">
 <link rel="stylesheet" href="rotation.css">
 <script defer src="rotation.js"></script>
@@ -14,53 +14,23 @@
 <script defer src="dashboard.js"></script>
 </head>
 <body>
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="#overview" aria-label="配置复盘簿 首页">
-      <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
-        <rect width="36" height="36" rx="10" fill="#0b6b59"/>
-        <path d="M8 27V16m6 11v-8m6 8V14m6 13v-5" stroke="#eefbf6" stroke-width="3.2" stroke-linecap="round"/>
-        <circle cx="26" cy="10" r="3.8" fill="#f2c97d"/>
-      </svg>
-      <span class="brand-text">配置复盘簿<small class="brand-ver">V3.1 业绩优先</small></span>
+<header>
+  <div class="wrap top">
+    <a class="brand" href="#overview">
+      <svg width="31" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <path d="M1 28V11L8 7V24Z" fill="#76dfc1"/><path d="M12 28V4l7 4v20Z" fill="#fff"/><path d="M23 28V13l7-4v19Z" fill="#76dfc1"/>
+      </svg>配置复盘簿
     </a>
-    <nav aria-label="看板导航">
-      <a href="#overview" aria-current="location">今日<span>判断</span></a>
-      <a href="#fundamentals">基本面</a>
-      <a href="#strategy"><span>评分</span>权重</a>
-      <a href="#styles">风格<span>价格</span></a>
-      <a href="#position"><span>我的</span>组合</a>
-      <a href="#pairs">分散<span>程度</span></a>
-      <a href="#paradigm"><span>验证</span>消息</a>
-      <a href="#audit"><span>查</span>数据</a>
-    </nav>
-    <div class="header-actions">
-      <button type="button" class="theme-btn" id="theme-toggle" aria-label="切换浅色或深色主题" title="切换浅色 / 深色主题">
-        <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="4.5"/><path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>
+    <nav aria-label="看板导航"><a href="#overview">本周计划</a><a href="#position">资金动向</a><a href="#market">市场数据</a></nav>
+    <div class="tools">
+      <button id="theme" type="button" aria-label="切换深浅色" title="切换深浅色">
+        <svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor"/>
         </svg>
-        <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>
-        </svg>
-      </button>
-      <button type="button" class="lookup" id="lookup" aria-haspopup="dialog">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-          <path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/>
-        </svg><span>查术语</span>
       </button>
     </div>
   </div>
 </header>
-<main id="app"><div class="wrap"><p class="empty">正在读取最近一次复盘…</p></div></main>
-<dialog id="glossary" aria-labelledby="glossary-title">
-  <div class="dialog-head">
-    <div class="between">
-      <h2 id="glossary-title">术语翻译本</h2>
-      <form method="dialog"><button aria-label="关闭术语翻译本" class="close">×</button></form>
-    </div>
-    <input id="term" type="text" role="searchbox" inputmode="search" placeholder="输入「扣非」「白条」「净现比」「ERP」…" aria-label="搜索术语和解释" autofocus>
-  </div>
-  <dl id="definitions"></dl>
-</dialog>
+<main id="app" class="wrap"><p class="empty">正在读取周报…</p></main>
 </body>
 </html>

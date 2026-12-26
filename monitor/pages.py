@@ -26,7 +26,11 @@ def validate(payload):
         raise ValueError("没有有效实时指标，保留上次发布")
     if not any(asset.get("valuation_date") for asset in payload.get("rotation", {}).get("assets", {}).values()):
         raise ValueError("五个指数估值均不可用，保留上次发布")
-    if payload.get("strategy_version") in ("3.0", "3.1"):
+    # A data-only snapshot needs no legacy cards. If included for the archive,
+    # keep checking both card sets so an incomplete legacy feed is not published.
+    if payload.get("strategy_version") in ("3.0", "3.1") and (
+        "offensive_cards" in payload or "dividend_cards" in payload
+    ):
         for key, codes in (("dividend_cards", {"930955", "515450"}),
                            ("offensive_cards", {"000510", "000300", "000905", "399006", "000688", "HSI", "HSTECH"})):
             cards = payload.get(key, [])
@@ -35,12 +39,20 @@ def validate(payload):
 
 
 def seed_history(storage, snapshot):
-    for point in snapshot["history"]:
+    for point in snapshot.get("history", []):
         if not storage.has_daily_snapshot(point["date"]):
             storage.save_daily_snapshot(point["date"], point["bottom"], point["top"], point["regime"], {})
-    for etf in snapshot["etf_flows"]:
+    for etf in snapshot.get("etf_flows", []):
         if etf["latest_date"] and etf["latest_shares_wan"] and etf["price"]:
             storage.save_etf_share(etf["latest_date"], etf["code"], etf["latest_shares_wan"], etf["price"])
+
+
+def weekly_snapshot(payload):
+    """Only keep dashboard observations in the portable copy, never scorecards."""
+    keys = ("schema", "demo", "generated_at", "metrics", "indices", "etf_flows", "rotation")
+    data = {key: payload[key] for key in keys if key in payload}
+    data["fundamentals"] = {"source_name": (payload.get("fundamentals") or {}).get("source_name")}
+    return data
 
 
 def write_offline(template, payload, target):
@@ -113,7 +125,7 @@ def main(argv=None):
         validate(payload)
     write_site_files(output, payload, template_dir=template)
     if os.environ.get("GITHUB_ACTIONS") != "true":
-        write_offline(template, payload, ROOT / "preview_site/配置复盘簿-V3.html")
+        write_offline(template, weekly_snapshot(payload), ROOT / "preview_site/配置复盘簿-V3.html")
     if args.prepare:
         _atomic_write(ROOT / SNAPSHOT, _dump(payload))
     if args.publish:
