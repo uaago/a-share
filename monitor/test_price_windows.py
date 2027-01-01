@@ -1,8 +1,9 @@
 from datetime import date, timedelta
+from urllib.parse import parse_qs, urlsplit
 import unittest
 from unittest.mock import patch
 
-from .providers import _fetch_em_kline, _fetch_tencent_kline, price_windows
+from .providers import _fetch_csindex_perf_history, _fetch_em_kline, _fetch_tencent_kline, _pe_history, price_windows
 
 
 class PriceWindowTests(unittest.TestCase):
@@ -29,6 +30,30 @@ class PriceWindowTests(unittest.TestCase):
         self.assertEqual(price_windows(self.bars[:-20]+self.bars[-1:]), (None, None, None))
         self.bars[-1] = ("2026-12-31", 1.35, 1)
         self.assertIsNone(price_windows(self.bars[-250:])[2])
+
+    @patch("monitor.providers.http_get_json")
+    def test_history_timeout_retries_disjoint_periods(self, get):
+        def respond(url, **options):
+            if options["retries"] == 1:
+                raise TimeoutError()
+            params = parse_qs(urlsplit(url).query)
+            start, end = (date.fromisoformat(params[key][0]) for key in ("startDate", "endDate"))
+            return {"data": [(start, end)]}
+        get.side_effect = respond
+        spans, _ = _fetch_csindex_perf_history("930955", 1850)
+        self.assertGreater(len(spans), 1)
+        self.assertEqual((spans[-1][1]-spans[0][0]).days, 1850)
+        for prev, cur in zip(spans, spans[1:]):
+            self.assertEqual(cur[0] - prev[1], timedelta(days=1))
+
+    def test_pe_history_requires_coverage_and_unique_consistent_observations(self):
+        rows = [{"tradeDate": d, "peg": p} for d, p, _ in self.bars]
+        ordered = _pe_history(rows[::-1]+rows[:1], 250, 365)
+        self.assertEqual(len(ordered), len(rows))
+        self.assertEqual(ordered[0][0], rows[0]["tradeDate"])
+        for incomplete in (rows[:10], rows[:80]+rows[107:], rows+[{**rows[0], "peg": 22}]):
+            with self.assertRaises(ValueError):
+                _pe_history(incomplete, 250, 365)
 
     @patch("monitor.providers.http_get_json")
     def test_dividend_etfs_never_mix_unadjusted_bars_into_ranges(self, get):

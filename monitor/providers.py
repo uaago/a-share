@@ -370,21 +370,56 @@ def _fetch_csindex_indicator_xls(index_code: str) -> tuple[dict[str, object], st
 
 def _fetch_csindex_perf_history(index_code: str, days: int = 420) -> tuple[list[dict], str]:
     """从中证指数官网获取历史每日收盘价、官方 PE 与全市场成交额 (tradingValue 亿元)。"""
-    end_dt = datetime.now(LOCAL_TZ)
+    end_dt = datetime.now(LOCAL_TZ).date()
     start_dt = end_dt - timedelta(days=days)
-    url = (
-        "https://www.csindex.com.cn/csindex-home/perf/index-perf?"
-        + urllib.parse.urlencode(
-            {
-                "indexCode": index_code,
-                "startDate": start_dt.strftime("%Y%m%d"),
-                "endDate": end_dt.strftime("%Y%m%d"),
-            }
-        )
-    )
-    data = http_get_json(url, headers=CSINDEX_HEADERS)
-    items = (data if isinstance(data, dict) else {}).get("data") or []
-    return items, url
+    if index_code == "000510":
+        start_dt = max(start_dt, date(2024, 9, 23))
+
+    def link(start, end):
+        return "https://www.csindex.com.cn/csindex-home/perf/index-perf?" + urllib.parse.urlencode({
+            "indexCode": index_code, "startDate": start.strftime("%Y%m%d"), "endDate": end.strftime("%Y%m%d")})
+
+    def fetch(url, attempts):
+        data = http_get_json(url, headers=CSINDEX_HEADERS, timeout=22, retries=attempts)
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            raise ValueError("中证历史数据为空")
+        return items
+
+    url = link(start_dt, end_dt)
+    if days < 900:
+        return fetch(url, 3), url
+    try:
+        return fetch(url, 1), url
+    except (OSError, ValueError):
+        # Retry smaller, non-overlapping windows. Never publish a partial join.
+        items = []
+        start = start_dt
+        while start <= end_dt:
+            end = min(end_dt, start + timedelta(days=599))
+            if (end_dt - end).days < 30:
+                end = end_dt
+            items.extend(fetch(link(start, end), 2))
+            start = end + timedelta(days=1)
+        return items, url
+
+
+def _pe_history(rows, minimum, span):
+    """Reject truncated samples, conflicting dates and gaps before ranking PE."""
+    series = {}
+    for row in rows:
+        pe = safe_float(row.get("peg"))
+        if pe is None or not math.isfinite(pe) or pe <= 0:
+            continue
+        day = date.fromisoformat(_fmt_date_ymd(str(row.get("tradeDate") or "")))
+        if day in series and series[day] != pe:
+            raise ValueError("同日 PE 冲突")
+        series[day] = pe
+    dates = sorted(series)
+    if (len(dates) < minimum or (dates[-1] - dates[0]).days < span
+            or any((b - a).days > 35 for a, b in zip(dates, dates[1:]))):
+        raise ValueError("PE 日度序列覆盖不足")
+    return [(day.isoformat(), series[day]) for day in dates]
 
 
 def _fetch_treasury_yields_3y() -> tuple[list[dict], str]:
@@ -1079,11 +1114,7 @@ def collect_dividend_and_offensive_metrics(
     # 1) 红利低波100 (930955) 近5年官方 PE 历史分位 + 本地 SQLite 股息率归档
     try:
         rows955, url955 = _fetch_csindex_perf_history("930955", days=1850)
-        pes955 = [
-            (_fmt_date_ymd(str(r.get("tradeDate") or "")), float(r["peg"]))
-            for r in rows955
-            if safe_float(r.get("peg")) and float(r["peg"]) > 0
-        ]
+        pes955 = _pe_history(rows955, minimum=1100, span=1800)
         if len(pes955) >= 20:
             vals = [x[1] for x in pes955]
             latest_dt, latest_pe = pes955[-1]
@@ -1222,11 +1253,7 @@ def collect_dividend_and_offensive_metrics(
     # 3) 中证A500 (000510) 官方全历史 PE 分位 & 实时 ERP / Z-Score（核心进攻宽基！）
     try:
         rows510, url510 = _fetch_csindex_perf_history("000510", days=1850)
-        pe_series_510 = [
-            (_fmt_date_ymd(str(r.get("tradeDate") or "")), float(r["peg"]))
-            for r in rows510
-            if safe_float(r.get("peg")) and float(r["peg"]) > 0
-        ]
+        pe_series_510 = _pe_history(rows510, minimum=400, span=600)
         if len(pe_series_510) >= 20:
             vals510 = [x[1] for x in pe_series_510]
             dt510, pe510_now = pe_series_510[-1]

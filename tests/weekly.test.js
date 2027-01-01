@@ -67,7 +67,7 @@ test("A500 distinguishes cheap prices from confirmed earnings and cash flow",()=
 });
 
 test("Dividend tiers depend on yields, spreads and reported earnings",()=>{
-  const f={div100_dpn_yoy:1,div100_ocf_np:1,cn10y_yield:1.7};
+  const f={div100_dpn_yoy:1,div100_ocf_np:1,cn10y_yield:1.7,div100_pe_5y_pct:50};
   for(const [dy,action] of [[3.9,"暂停加仓"],[4,"持有底仓"],[4.5,"小额定投"],[5,"按计划投"],[5.5,"分批补仓"]]){
     assert.equal(guide({...f,div100_dy:dy})[1].action,action);
   }
@@ -76,7 +76,7 @@ test("Dividend tiers depend on yields, spreads and reported earnings",()=>{
   assert.equal(guide({...f,div100_dy:5.5,cn10y_yield:null})[1].action,"核对利差");
 });
 
-const redValues={div100_dpn_yoy:3,div100_ocf_np:1.1,div100_dy:5.5,cn10y_yield:1.5,
+const redValues={div100_dpn_yoy:3,div100_ocf_np:1.1,div100_dy:5.5,cn10y_yield:1.5,div100_pe_5y_pct:50,
   sp_div50_dpn_yoy:2,sp_div50_ocf_np:1.2,sp_div50_dy:5.5,
   csi_a500_pe_hist_pct:15,csi_a500_dpn_yoy:4,csi_a500_ocf_np:1.1};
 const rowsOf=data=>Weekly.guide(Weekly.read(data,today));
@@ -96,6 +96,7 @@ test("52-week and annual limits apply to each ETF independently, without clearin
   data.indices[1]=marketPrice("515100",20,-3,true);
   assert.deepEqual(red(data),[25,0]);
   assert.deepEqual(red(fixture({...redValues,div100_pe_5y_pct:92})),[25,50]);
+  assert.deepEqual(red(fixture({...redValues,div100_pe_5y_pct:null})),[25,50]);
 });
 
 test("Liquidity can only reduce eligible purchases, not override poor earnings or trigger selling",()=>{

@@ -111,7 +111,7 @@ const Weekly = (() => {
       const spread=paired?Math.round((dy-rate)*100)/100:null;
       const label=estimate?"估算股息率":"股息率";
       const line=trend(view,estimate?"515450":"515100");
-      const pe=estimate?null:percent(available("div100_pe_5y_pct"));
+      const pe=estimate||date("div100_pe_5y_pct")!==close?null:percent(available("div100_pe_5y_pct"));
       const base={group:"income",name,line,budget:0,summary:label+" "+(dy>0?dy.toFixed(2)+"%":"—"),
         details:[reading(id,label,dy>0?dy:null,dy?.toFixed(2)+"%"),
           reading(rateId,"十年国债收益率",rate,rate?.toFixed(2)+"%"),...f.details],
@@ -129,7 +129,8 @@ const Weekly = (() => {
         "样本扣非利润同比下降。先核实分红能否持续，暂不按高股息加仓。":"财报样本不完整，等盈利和现金流确认。"};
       if(!fundsFlow.cap) return {...base,action:"暂停加仓",reason:fundsFlow.reason+"，先留现金。"};
       const limits=[line.warm&&"价格偏高",line.weak&&"仍在 60 日线和年线下方",
-        pe>=80&&"五年 PE 分位偏高",!f.sound&&"样本现金流偏弱",dy<5&&"股息率未达 5%",
+        !estimate&&pe==null&&"五年 PE 分位待核",pe>=80&&"五年 PE 分位偏高",
+        !f.sound&&"样本现金流偏弱",dy<5&&"股息率未达 5%",
         fundsFlow.cap===50&&fundsFlow.reason].filter(Boolean);
       const budget=limits.length?50:100;
       const action=budget===50?"小额定投":dy>=5.5&&spread>=3.8?"分批补仓":"按计划投";
