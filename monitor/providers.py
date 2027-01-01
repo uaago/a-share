@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 import logging
+import math
 import re
 import statistics
 import time
@@ -183,7 +184,8 @@ def _fetch_tencent_kline(tx_code: str, limit: int = 260) -> tuple[list[tuple[str
     url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={urllib.parse.quote(tx_code)},day,,,{limit},qfq"
     data = http_get_json(url, timeout=10, retries=2)
     node = ((data if isinstance(data, dict) else {}).get("data") or {}).get(tx_code) or {}
-    bars = node.get("qfqday") or node.get("day") or []
+    # A cash distribution must not look like a price drop in the dividend filters.
+    bars = node.get("qfqday") or ([] if tx_code in ("sh515100", "sh515450") else node.get("day")) or []
     rows: list[tuple[str, float, float]] = []
     for bar in bars:
         if isinstance(bar, list) and len(bar) >= 6:
@@ -238,7 +240,7 @@ def _fetch_em_kline(secid: str, limit: int = 260) -> tuple[list[tuple[str, float
                 "fields1": "f1,f2,f3",
                 "fields2": "f51,f53,f57",
                 "klt": "101",
-                "fqt": "0",
+                "fqt": "1" if secid in ("1.515100", "1.515450") else "0",
                 "end": "20500101",
                 "lmt": str(limit),
             }
@@ -571,6 +573,32 @@ def compute_weighted_constituent_stats(
 
 # ── 各业务维度采集函数 ────────────────────────────────────────────────────
 
+def price_windows(bars: list[tuple[str, float, float]]) -> tuple[float | None, float | None, dict | None]:
+    """Use dated closes only. A 52-week range and 250 sessions have different cutoffs."""
+    if len(bars) < 250:
+        return None, None, None
+    try:
+        days = [date.fromisoformat(row[0]) for row in bars]
+    except (TypeError, ValueError):
+        return None, None, None
+    if any(not 0 < (b-a).days <= 16 for a, b in zip(days, days[1:])):
+        return None, None, None
+    closes = [row[1] for row in bars]
+    if any(not math.isfinite(p) or p <= 0 for p in closes):
+        return None, None, None
+    mean = statistics.fmean(closes[-250:])
+    bias = round((closes[-1] / mean - 1) * 100, 2)
+    cutoff = days[-1] - timedelta(weeks=52)
+    window = [p for d, p in zip(days, closes) if d > cutoff]
+    result = None
+    if days[0] <= cutoff and len(window) >= 200 and max(window) > min(window):
+        low, high = min(window), max(window)
+        result = {"start": days[-len(window)].isoformat(), "count": len(window),
+                  "low": low, "high": high, "close": closes[-1],
+                  "position_pct": round((closes[-1] - low) * 100 / (high - low), 2)}
+    return round(mean, 6), bias, result
+
+
 def collect_index_snapshots(
     indices_cfg: list[dict],
 ) -> tuple[list[IndexSnapshot], dict[str, list[tuple[str, float, float]]], list[str]]:
@@ -627,14 +655,10 @@ def collect_index_snapshots(
             if closes[-20] > 0:
                 gain20 = round(((price / closes[-20]) - 1.0) * 100.0, 2)
         if len(closes) >= 60:
-            ma60 = round(sum(closes[-60:]) / 60.0, 2)
+            ma60 = round(statistics.fmean(closes[-60:]), 6)
             if closes[-60] > 0:
                 gain60 = round(((price / closes[-60]) - 1.0) * 100.0, 2)
-        if len(closes) >= 200:
-            win = min(250, len(closes))
-            ma250 = round(sum(closes[-win:]) / win, 2)
-            if ma250 > 0:
-                bias250 = round(((price / ma250) - 1.0) * 100.0, 2)
+        ma250, bias250, range_52w = price_windows(kl)
 
         snapshots.append(
             IndexSnapshot(
@@ -657,6 +681,7 @@ def collect_index_snapshots(
                 source_url=item.get("verify_url") or _em_quote_page_url(secid),
                 api_url=kline_url,
                 as_of=as_of,
+                range_52w=range_52w,
             )
         )
     return snapshots, klines_cache, warnings

@@ -11,11 +11,19 @@ const raw={
     {id:"margin_5d_chg_yi",status:"live",value:-2,as_of:"2026-05-07"}]
 };
 const plan=(data,book)=>Weekly.plan(Weekly.read(data,today),book,book&&Rotation.summarize(book,today));
-const fixture=(values,as_of=today)=>({...raw,metrics:[...raw.metrics,
-  ...Object.entries(values).map(([id,value])=>({id,value,as_of,status:"live"}))]});
+function marketPrice(code,pos=45,bias=0,weak=false){
+  const close=1+pos/100;
+  return {code,as_of:today,price:close,ma60:close+(weak ? .01 : -.01),ma250:close/(1+bias/100),bias_ma250_pct:bias,
+    range_52w:{low:1,high:2,start:"2025-05-12",count:243,close,position_pct:pos}};
+}
+const fixture=(values,as_of=today)=>({...raw,
+  indices:["000510","515100","515450","000300","000905"].map(code=>marketPrice(code)),
+  metrics:[raw.metrics[0],{...raw.metrics[1],value:1},
+    ...Object.entries({...values,shibor_on:values.shibor_on??1.5,ashare_turnover_vs_60d:values.ashare_turnover_vs_60d??1,hs300_pe_pct:values.hs300_pe_pct??45})
+      .map(([id,value])=>({id,value,as_of,status:"live"}))]});
 const guide=values=>Weekly.guide(Weekly.read(fixture(values),today));
 
-test("Scores, ETF flows and financing cannot change the plan in either direction",()=>{
+test("Legacy scores and flows alone cannot force buying or override a risk warning",()=>{
   for(const input of [raw,fixture({csi_a500_pe_hist_pct:85,csi_a500_dpn_yoy:-1})]){
     const expected=plan(input);
     assert.deepEqual(plan({...input,cards:{bottom:{total:12}},offensive_cards:[{exit_pressure:10}]}),expected);
@@ -46,7 +54,7 @@ test("Old, demo, missing or cached data cannot justify a new allocation",()=>{
 
 test("A500 distinguishes cheap prices from confirmed earnings and cash flow",()=>{
   const f={csi_a500_dpn_yoy:2,csi_a500_ocf_np:1};
-  for(const [pe,action] of [[0,"分批补仓"],[20,"小额定投"],[40,"持有底仓"],[60,"放慢投入"],[80,"暂停加仓"]]){
+  for(const [pe,action] of [[0,"分批补仓"],[20,"小额定投"],[40,"持有底仓"],[60,"暂停加仓"],[80,"暂停加仓"]]){
     assert.equal(guide({...f,csi_a500_pe_hist_pct:pe})[0].action,action);
   }
   const low=fixture({...f,csi_a500_pe_hist_pct:10});
@@ -66,6 +74,76 @@ test("Dividend tiers depend on yields, spreads and reported earnings",()=>{
   assert.equal(guide({...f,div100_dy:5,cn10y_yield:2.3})[1].action,"持有底仓");
   assert.equal(guide({...f,div100_dy:5.5,div100_dpn_yoy:-1})[1].action,"核实分红");
   assert.equal(guide({...f,div100_dy:5.5,cn10y_yield:null})[1].action,"核对利差");
+});
+
+const redValues={div100_dpn_yoy:3,div100_ocf_np:1.1,div100_dy:5.5,cn10y_yield:1.5,
+  sp_div50_dpn_yoy:2,sp_div50_ocf_np:1.2,sp_div50_dy:5.5,
+  csi_a500_pe_hist_pct:15,csi_a500_dpn_yoy:4,csi_a500_ocf_np:1.1};
+const rowsOf=data=>Weekly.guide(Weekly.read(data,today));
+const red=data=>rowsOf(data).slice(1,3).map(r=>r.budget/2);
+const setMetric=(data,id,edit)=>Object.assign(data.metrics.find(m=>m.id===id),edit);
+
+test("52-week and annual limits apply to each ETF independently, without clearing the base",()=>{
+  const data=fixture(redValues);
+  for(const [pos,bias,share] of [[0,0,50],[69,7,50],[70,1,25],[20,8,25],[80,8,0],[89,7,25],[90,1,0],[50,15,0]]){
+    data.indices[1]=marketPrice("515100",pos,bias);
+    assert.deepEqual(red(data),[share,50]);
+    if(!share) assert.match(Weekly.instructions(rowsOf(data)[1]).held,/持有/);
+  }
+  data.indices[2]=marketPrice("515450",97,11);
+  assert.deepEqual(red(data),[0,0]);
+  assert.match(plan(data).facts,/暂停定投/);
+  data.indices[1]=marketPrice("515100",20,-3,true);
+  assert.deepEqual(red(data),[25,0]);
+  assert.deepEqual(red(fixture({...redValues,div100_pe_5y_pct:92})),[25,50]);
+});
+
+test("Liquidity can only reduce eligible purchases, not override poor earnings or trigger selling",()=>{
+  const data=fixture(redValues);
+  setMetric(data,"ashare_turnover_vs_60d",{value:.79});
+  assert.deepEqual(red(data),[25,25]);
+  assert.equal(rowsOf(data)[0].budget,50);
+  setMetric(data,"shibor_on",{value:2.15});
+  assert.deepEqual(red(data),[0,0]);
+  assert.equal(rowsOf(data)[0].budget,0);
+  assert.equal(rowsOf(data).some(r=>r.tone==="risk"),false);
+  setMetric(data,"shibor_on",{status:"cache"});
+  setMetric(data,"ashare_turnover_vs_60d",{as_of:"2025-01-01"});
+  assert.deepEqual(red(data),[0,0]);
+  assert.deepEqual(red(fixture({...redValues,div100_dpn_yoy:-2,sp_div50_dy:3.8})),[0,0]);
+  const outflow=fixture(redValues);
+  setMetric(outflow,"margin_5d_chg_yi",{value:-500});
+  assert.deepEqual(red(outflow),[25,25]);
+  setMetric(outflow,"nt_flow_2w_yi",{value:1000});
+  assert.deepEqual(red(outflow),[25,25]);
+});
+
+test("Old snapshots, misaligned prices, invalid ranges or missing MA250 never allow a top-up",()=>{
+  for(const edit of [x=>delete x.range_52w,x=>x.range_52w.low=2,x=>x.range_52w.count=10,
+    x=>x.range_52w.position_pct=1,x=>x.ma250=null,x=>x.as_of="2026-05-07"]){
+    const data=fixture(redValues);
+    edit(data.indices[1]);
+    assert.deepEqual(red(data),[0,50]);
+  }
+  const old=fixture(redValues);
+  setMetric(old,"div100_dy",{as_of:"2026-05-07"});
+  setMetric(old,"cn10y_yield",{as_of:"2026-05-07"});
+  assert.deepEqual(red(old),[0,0]);
+});
+
+test("Broad index trend limits cheap PE purchases, never upgrades high PE",()=>{
+  const data=fixture({...redValues,hs300_pe_pct:65,csi500_pe_pct:15,csi500_dpn_yoy:2,csi500_ocf_np:1.2});
+  assert.equal(rowsOf(data)[0].budget,100);
+  data.indices[0]=marketPrice("000510",15,-15,true);
+  assert.equal(rowsOf(data)[0].budget,50);
+  data.indices[0]=marketPrice("000510",91,8);
+  assert.equal(rowsOf(data)[0].budget,0);
+  data.indices[0]=marketPrice("000510",35,-1);
+  setMetric(data,"hs300_pe_pct",{value:80});
+  assert.equal(rowsOf(data)[0].budget,50);
+  data.indices[3]=marketPrice("000300",5,-12,true);
+  const peers=Weekly.guide(Weekly.read(data,today),true);
+  assert.deepEqual(peers.map(x=>[x.name,x.budget]),[["沪深300",0],["中证500",100]]);
 });
 
 test("A holiday estimate can use the prior close, never a future observation",()=>{

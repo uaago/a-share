@@ -63,6 +63,7 @@ class IndexSnapshot:
     source_url: str = ""
     api_url: str = ""
     as_of: str = ""
+    range_52w: dict | None = None
 
 
 @dataclass

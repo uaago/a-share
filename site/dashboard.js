@@ -156,6 +156,7 @@ function chart(view){
 
 function brief(view,book,summary,rows){
   const p=Weekly.plan(view,book,summary,rows);
+  const flow=Weekly.liquidity(view);
   const bond=rows.find(r=>r.group==="bond");
   const bondText={rally:"目标内继续持有，新钱暂不追涨。",rising:"停止追加，超配部分再分批转短债。",
     stabilized:"仅在低配时分批补，先留足现金。",hold:"维持原有配置，短期用钱留现金。"};
@@ -167,6 +168,8 @@ function brief(view,book,summary,rows){
     h("div",{class:"between titlebar"},h("div",{class:"eyebrow"},h("i"),"每日参考"),button("判断依据 ›",()=>method(view),"text")),
     h("h1",null,p.title),h("p",{class:"reason"},why),
     view.valid&&p.facts&&h("p",{class:"evidence"},p.facts),
+    view.valid&&!book&&h("button",{type:"button",class:"liquidity-line",onclick:()=>flowDetail(view)},
+      h("strong",null,"流动性"),h("span",null,flow.reason+"，"+(flow.cap===0?"暂停新增":flow.cap===50?"可投额度上限减半":"不额外限额")),"›"),
     !book&&view.valid&&bond?.state&&h("p",{class:"evidence bond-line"},h("strong",null,bond.name+"　"),bondText[bond.state]),
     h("div",{class:"checkline"},h("strong",null,view.valid&&view.friday&&!book?"周五复盘":"下次复核"),h("span",null,p.check)));
 }
@@ -188,7 +191,55 @@ function bondEvidence(view,row){
   ];
 }
 
+function flowDetail(view){
+  const flow=Weekly.liquidity(view);
+  const field=(id,label,text)=>note(button(label+" · "+short(view.metrics[id]?.as_of),()=>metricDialog(view,id),"text"),text);
+  popup("流动性 · "+flow.label,
+    h("p",null,flow.reason+"。"+(flow.cap===0?"暂不新增宽基和红利。":flow.cap===50?
+      "符合条件的宽基、红利最多投入各自原额度的一半，已有停投条件继续生效。":"可按原额度复核，仍需满足估值和财报条件。")),
+    field("shibor_on","隔夜 Shibor",currency(flow.overnight,3,"%")),
+    field("ashare_turnover_vs_60d","全 A 成交额 · 5 日均值 / 60 日均值",currency(flow.ratio,2," 倍")),
+    field("margin_5d_chg_yi","融资余额近 5 日变化",sign(view.margin,1," 亿元")),
+    sub("点指标查看来源。市场缩量、融资余额下降、隔夜利率偏高分别反映交易活跃度、杠杆需求和银行间资金成本。"),
+    h("p",null,"仅限制新增投入。资金面宽松也不能单独触发买入，样本 ETF 申赎只作背景。"),
+    button("查看限额规则",()=>method(view),"text"));
+}
+
+function trendEvidence(line,income){
+  if(!line) return sub("缺少同日 52 周区间或完整均线数据，不据此补仓。");
+  const r=line.range,digits=income?3:2;
+  return [
+    h("h3",null,income?"价格位置 · ETF "+line.code:"价格位置 · "+line.code),
+    note("52 周收盘区间位置",currency(line.pos,1,"%")),
+    h("div",{class:"price-range","aria-hidden":"true"},h("i",{style:"left:"+line.pos+"%"})),
+    h("div",{class:"range-ends"},h("small",null,"低 "+currency(r.low,digits)),h("small",null,"收盘 "+currency(r.close,digits)),h("small",null,"高 "+currency(r.high,digits))),
+    note("相对 250 日均线",pct(line.bias)),
+    note("60 日线 / 250 日线",currency(line.ma60,digits)+" / "+currency(line.year,digits)),
+    sub(link(income?"前复权 ETF 收盘价":"指数收盘价",line.source)," · "+r.start+" 至 "+line.asOf+"，共 "+r.count+" 个交易日。区间最低为 0%，最高为 100%。"),
+    income&&line.hot&&sub("恢复复核需同时满足位置低于 90%、年线偏离低于 15%，且当位置仍在 80% 以上时，偏离须低于 8%。")
+  ];
+}
+
 function guidePanel(view,rows,book,summary){
+  const peers=Weekly.guide(view,true);
+  const income=rows.filter(r=>r.group==="income");
+  function monthly(){
+    const total=income.reduce((sum,r)=>sum+r.budget/2,0);
+    const limit=summary&&summary.ready&&summary.recent&&summary.reserve!=null&&!book.pending&&summary.due?
+      Math.max(0,Math.min(summary.spare,summary.targets.income-summary.buckets.income)):null;
+    popup("红利低波 · 月度再平衡",
+      h("p",null,total?"两只合计最多使用本月红利预算的 "+total+"%。先扣除本月已投，合计不超过红利目标缺口。":
+        "两只本月都不追加，保留已有底仓，未用预算留在现金。"),
+      book&&sub(limit==null?"先按首页个人计划核对持仓、在途交易、现金底线和复盘日。":
+        "按本机目标缺口和可用现金，本次合计最多可补 "+money(total?limit:0)+" 元，仍受下方月预算限制。"),
+      table(["品种","操作","占月预算","每千元示例"],income.map(r=>[r.name,r.action,r.budget/2+"%",r.budget*5+" 元"])),
+      note("留作现金",100-total+"%"),
+      h("h3",null,"每月只复核一次投入额度"),
+      h("p",null,"两只默认各分一半。一只停投，另一只不接收闲置额度。先留足应急现金，再用闲钱补低配。已经达标或超配时不加。"),
+      h("p",null,"若合计超配，先把新钱投向组合中其他低配项。只有到个人复盘日仍超出目标、且需要降低风险时，再分批处理超出部分。"),
+      sub("页面不读取交易记录，请自行扣除当月已投金额。每天更新行情，每月只用一次预算。"),
+      button("查看分档和复投条件",()=>method(view),"text"));
+  }
   function detail(row){
     const steps=Weekly.instructions(row);
     const personal=book&&view.valid?Weekly.plan(view,book,summary,rows):null;
@@ -197,7 +248,12 @@ function guidePanel(view,rows,book,summary){
       h("p",null,row.reason),
       h("dl",{class:"trade-steps"},[["已有仓位",steps.held],["新增资金",steps.cash],["改变条件",steps.next]].map(
         ([label,detail])=>[h("dt",null,label),h("dd",null,detail)])),
-      (row.tone==="add"||row.tone==="risk"||row.state==="stabilized")&&sub("分批比例仅为示例，以目标缺口或超配额为基数。先留足现金，每次复核最多执行一批。"),
+      (row.tone==="risk"||row.state==="stabilized")&&sub("分批比例仅为示例，以目标缺口或超配额为基数。先留足现金，每次复核最多执行一批。"),
+      row.group==="income"&&view.valid&&button("查看两只红利本月分配",monthly,"text"),
+      (row.group==="income"||row.group==="core")&&[
+        trendEvidence(row.line,row.group==="income"),
+        view.valid&&button("流动性 · "+Weekly.liquidity(view).reason+" ›",()=>flowDetail(view),"text"),
+        h("h3",null,row.group==="income"?"分红与现金流":"估值与盈利")],
       row.group==="bond"&&bondEvidence(view,row),
       isNum(row.spread)&&note("股息率减十年国债收益率",sign(row.spread,2," 个百分点")),
       row.note&&sub(row.note),
@@ -211,11 +267,19 @@ function guidePanel(view,rows,book,summary){
       row.details.some(item=>item.id.endsWith("_dpn_yoy"))&&sub("扣非净利同比取样本加权中位数，现金流仅含非金融样本。两者均不代表指数整体。"),
       button("查看判断规则",()=>method(view),"text"));
   }
+  function signal(row){
+    const line=row.line,incomeRow=row.group==="income";
+    const extra=line?(incomeRow?"52 周位置 "+currency(line.pos,1,"%")+" · 年线 "+sign(line.bias,1,"%"):"年线 "+sign(line.bias,1,"%")):"";
+    return h("button",{type:"button",class:"signal "+row.group+" "+(row.tone||""),onclick:()=>detail(row)},
+      h("span",null,row.name),h("small",{class:extra?"trend-set":null},h("span",null,row.summary),extra&&h("span",null,extra)),
+      h("strong",null,row.action),h("i",{"aria-hidden":"true"},"›"));
+  }
   return h("section",{class:"guide","aria-label":"分项参考"},
-    head("分项参考",h("small",null,"PE、PB 均为历史分位")),
-    rows.map(row=>h("button",{type:"button",class:"signal "+(row.tone||""),onclick:()=>detail(row)},
-      h("span",null,row.name),h("small",null,row.summary),h("strong",null,row.action),h("i",{"aria-hidden":"true"},"›"))),
-    sub("点开各行查看已有仓位、新增资金和改变条件。两只红利共用预算。"));
+    head("分项参考",view.valid&&button("红利月度分配 ›",monthly,"text")),
+    rows.map(signal),
+    h("details",{class:"peers"},h("summary",null,"宽基对照 · 沪深300 / 中证500"),
+      peers.map(signal),sub("同一份宽基预算，避免重复买入。PE 与各指数自身历史比较，A500 发布以来的样本较短。")),
+    sub("年线为 250 日均线，PE、PB 为历史分位。点各行查看操作条件。"));
 }
 
 function portfolio(view,book,s,actions){
@@ -225,11 +289,11 @@ function portfolio(view,book,s,actions){
       const m=view.metrics[id],v=view.metric(id);
       return note(name+" · "+short(m?.as_of),delta(v,sign(v,1,unit)));
     };
-    el.append(head("资金动向",button("来源与口径",()=>metricDialog(view,"资金"),"text")),
+    el.append(head("资金动向",button("流动性与额度 ›",()=>flowDetail(view),"text")),
       item("样本 ETF 近两周估算净申购","nt_flow_2w_yi"," 亿元"),
       item("融资余额近 5 日变化","margin_5d_chg_yi"," 亿元"),
       item("南向近 5 日净买入","southbound_5d_yi"," 亿港元"),
-      sub("ETF 申赎按份额变化估算，无法确认国家队买卖。资金流仅供观察。"));
+      sub("ETF 申赎按份额变化估算，无法确认国家队买卖。仅作观察。"));
     if(actions){
       el.append(h("div",{class:"load"},h("h2",null,"我的组合"),sub("导入持仓后查看占比与集中度，数据仅在本页处理。"),
         button("导入持仓",actions.load,"primary"),button("手工填写",actions.edit)));
@@ -361,14 +425,19 @@ function market(view){
 function method(view){
   const offline=Boolean(document.querySelector("#snapshot"));
   popup("判断依据",h("h3",null,"底仓与机动仓"),
-    h("p",null,"先留足现金和短债。周五复核偏离目标的部分，估值过热时分批减机动仓，保留长期底仓。ETF 申赎与融资变化只作背景。"),
+    h("p",null,"先留足现金。每天看数据，周五核对偏离，红利每月按预算补低配。价格高先停新增，不据此清仓。"),
     offline&&h("p",null,"持仓超过 7 天，先更新数据。有在途交易先核对到账金额。现金低于已设储备时，优先补足储备。"),
-    h("h3",null,"A500 · 估值与盈利"),
-    h("p",null,"PE 分位低于 20% 分批补，20% 至 40% 小额投。两档均要求同季样本扣非利润同比不降、经营现金流覆盖净利。40% 起持有，60% 起放慢，80% 起停加，若扣非利润下降再分批减。"),
-    sub("从 2024 年 9 月发布起计算，历史较短。财报仅代表样本。"),
+    h("h3",null,"价格位置 · 宽基与红利"),
+    h("p",null,"52 周位置按（最新收盘 − 最低收盘）÷（最高收盘 − 最低收盘）计算。年线偏离为收盘价相对最近 250 个交易日平均收盘价的涨跌幅。"),
+    h("p",null,"位置 ≥ 90%、年线偏离 ≥ 15%，或位置 ≥ 80% 且偏离 ≥ 8%，任一成立即停加。位置 ≥ 70%、偏离 ≥ 8% 或同时跌破 60 日线和年线，最多用一半额度。多项限制取最严的一项。"),
+    h("h3",null,"宽基 · 先看 PE 再看走势"),
+    h("p",null,"PE 分位低于 40%，同季样本扣非利润不降且经营现金流覆盖净利，才考虑新增。20% 起或价格在年线上方，最多半份。40% 起只持有，60% 起停加，达到 80% 且利润下降才减超配机动仓。"),
+    sub("A500 自 2024 年 9 月发布，样本较短。沪深300 PE 分位达到 80% 或缺失时，A500 最多投半份。"),
     h("h3",null,"红利低波 · 股息率与国债利差"),
     h("p",null,"股息率低于 4% 停加，4% 起持有，4.5% 起小额投，5% 起按计划投，5.5% 起可分批补。新增要求利差至少 2.8 个百分点，分批补要求至少 3.8 个百分点。"),
-    h("p",null,"财报不齐或样本扣非利润下降，先核实分红。非金融样本经营现金流低于净利，最多小额投入。"),
+    h("p",null,"两只各占每月红利预算的一半。财报不齐或样本扣非利润下降先停投。股息率低于 5%、非金融样本经营现金流低于净利，或红利低波100 自身五年 PE 分位达到 80%，本只最多用自身额度的一半。南方红利50 不套用另一只的 PE。"),
+    h("h3",null,"流动性 · 只收紧新增预算"),
+    h("p",null,"隔夜 Shibor ≥ 2.15%、全 A 近 5 日与 60 日均成交额之比低于 0.8、融资余额近 5 日下降，任一成立或缺一项时最多半份。利率偏高且另有一项恶化，或缺两项时暂停新增。ETF 申赎不单独决定仓位。"),
     h("h3",null,"成长 · 防止估值透支"),
     h("p",null,"科创和创业板看三项。PE 分位达到 80%、样本扣非利润下降、成交拥挤。满足两项才分批减机动仓。PE 分位低于 20% 且 PB 分位达到 80% 时，警惕盈利高点。"),
     sub("拥挤要求同日全 A 五日均量分位达到 80%，且 TMT 五日成交占比超过 40%。恒科仅看估值。纳指与其他科技仓合并检查集中度。"),

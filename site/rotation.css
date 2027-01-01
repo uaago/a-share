@@ -1,17 +1,28 @@
 .guide{padding:20px clamp(18px,2.1vw,30px) 16px;min-width:0}
 .guide>.between{margin-bottom:7px}
-.signal{display:grid;width:100%;grid-template-columns:minmax(100px,1fr) minmax(155px,1.35fr) 72px 10px;
+.signal{display:grid;width:100%;grid-template-columns:minmax(96px,.55fr) minmax(0,1.45fr) 70px 10px;
   text-align:left;align-items:center;gap:10px;padding:10px 0;border:0;border-bottom:1px solid var(--line);
   border-radius:0;background:transparent;font-size:14px}
 .signal:hover{background:var(--wash);border-color:var(--edge)}
-.signal small{font-size:13px;color:var(--slate);white-space:nowrap}
+.signal small{font-size:13px;color:var(--slate);overflow-wrap:anywhere}
+.trend-set{display:flex;flex-wrap:wrap;column-gap:12px}
+.trend-set span{white-space:nowrap}
 .signal strong{font-weight:600;text-align:right}
 .signal i{color:var(--dim);font-style:normal;text-align:right;font-size:18px;line-height:1}
 .signal.risk strong{color:var(--gain)}
 .signal.add strong{color:var(--accent)}
 .signal.muted strong{color:var(--dim)}
-.signal:last-of-type{background:linear-gradient(to right,var(--wash),transparent 94%)}
-.signal:last-of-type:hover{background:var(--wash)}
+.signal.bond{background:linear-gradient(to right,var(--wash),transparent 94%)}
+.signal.bond:hover{background:var(--wash)}
+.peers{margin-top:10px}
+.liquidity-line{display:flex;gap:9px;align-items:baseline;text-align:left;color:var(--accent);padding:8px 0 0;background:none;border:0}
+.liquidity-line strong{flex:none}
+.liquidity-line span{color:var(--slate)}
+.liquidity-line:hover span{text-decoration:underline}
+.price-range{height:5px;border-radius:4px;background:var(--edge);position:relative;margin:14px 5px 7px}
+.price-range i{position:absolute;top:50%;transform:translate(-50%,-50%);background:var(--teal);width:12px;height:12px;border-radius:50%;border:2px solid var(--paper)}
+.range-ends{display:flex;justify-content:space-between;gap:4px;flex-wrap:wrap}
+.guide>.sub{margin-top:4px}
 .bond-line strong{color:var(--accent);font-weight:600}
 .trade-steps{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:10px 14px;
   padding:14px 16px;margin:12px 0;background:var(--wash);border-radius:8px;line-height:1.7}

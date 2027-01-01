@@ -31,10 +31,35 @@ const Weekly = (() => {
     return {data,today,prices,metrics,close,published,valid,metric,available,levels,flow,margin,friday};
   }
 
+  function trend(view,code){
+    const p=view.prices[code],r=p?.range_52w;
+    if(!view.valid||p?.as_of!==view.close||!r||!recent(r.start,view.close,364)||recent(r.start,view.close,345)||
+        !Number.isInteger(r.count)||r.count<200||!(r.low>0&&r.high>r.low&&r.close>=r.low&&r.close<=r.high)||
+        ![r.low,r.high,r.close,r.position_pct,p.ma250,p.bias_ma250_pct,p.ma60].every(numeric)||
+        p.ma250<=0||p.ma60<=0||Math.abs((r.close-r.low)*100/(r.high-r.low)-r.position_pct)>.02||
+        Math.abs((r.close/p.ma250-1)*100-p.bias_ma250_pct)>.02) return null;
+    const pos=r.position_pct,bias=p.bias_ma250_pct;
+    const hot=pos>=90||bias>=15||(pos>=80&&bias>=8);
+    return {code,range:r,pos,bias,year:p.ma250,ma60:p.ma60,asOf:p.as_of,source:p.api_url,
+      hot,warm:pos>=70||bias>=8,weak:r.close<p.ma60&&bias<0};
+  }
+
+  function liquidity(view){
+    const rate=view.available("shibor_on"),volume=view.available("ashare_turnover_vs_60d");
+    const overnight=rate>0&&rate<30?rate:null,ratio=volume>0?volume:null;
+    const missing=[overnight,ratio,view.margin].filter(x=>!numeric(x)).length;
+    const tight=overnight>=2.15,thin=ratio!=null&&ratio<0.8,falling=view.margin<0;
+    const causes=[tight&&"隔夜利率偏高",thin&&"市场缩量",falling&&"融资余额下降",missing>0&&"部分读数待核"].filter(Boolean);
+    const cap=missing>=2||tight&&(thin||falling)?0:causes.length?50:100;
+    return {overnight,ratio,cap,label:missing>=2?"流动性待核":cap===0?"资金偏紧":cap===50?"谨慎投入":"按原计划",
+      reason:causes.join("、")||"资金面未触发限额"};
+  }
+
   // Each row keeps the observations used by the rule so the detail view can
   // show the exact dates, sources and sample coverage behind the conclusion.
-  function guide(view){
+  function guide(view,peers=false){
     const {close,valid,metrics,available,metric,published}=view;
+    const fundsFlow=liquidity(view);
     const date=id=>metrics[id]?.as_of;
     const percent=value=>numeric(value)&&value>=0&&value<=100?value:null;
     const fmt=value=>numeric(value)?value.toFixed(1)+"%":"—";
@@ -49,20 +74,34 @@ const Weekly = (() => {
         details:[reading(profit,"样本扣非净利同比",yoy,sign(yoy,1,"%")),
           reading(cash,"非金融样本经营现金流 / 净利",ratio,ratio?.toFixed(2)+" 倍")]};
     }
-    function broad(){
-      const id="csi_a500_pe_hist_pct",pe=percent(available(id)),f=reports("csi_a500");
-      const base={group:"core",name:funds.core,summary:"PE 分位 "+fmt(pe),details:[reading(id,"发布以来 PE 分位",pe),...f.details]};
+    function broad(code,name,key){
+      const core=code==="000510",id=core?"csi_a500_pe_hist_pct":key+"_pe_pct";
+      const pe=percent(available(id)),f=reports(key),line=trend(view,code);
+      const reference=core?percent(available("hs300_pe_pct")):null;
+      const base={group:"core",name,line,summary:"PE 分位 "+fmt(pe),budget:0,
+        details:[reading(id,core?"发布以来 PE 分位":"PE 历史分位",pe),...f.details]};
+      if(core) base.details.push(reading("hs300_pe_pct","对照 · 沪深300 PE 分位",reference));
       if(pe==null) return {...base,...unavailable};
       if(pe>=80&&numeric(f.yoy)&&f.yoy<0) return {...base,action:"分批减仓",tone:"risk",
         reason:"估值处于高位，样本扣非利润同比下降。只分批减机动仓，保留底仓。"};
-      if(pe>=60) return {...base,action:pe>=80?"暂停加仓":"放慢投入",reason:pe>=80?
-        "估值进入最高两成，等盈利兑现。若样本扣非利润转负，再考虑减机动仓。":"估值高于历史中位，放慢新增投入，保留底仓。"};
-      if(pe>=40) return {...base,action:"持有底仓",reason:"估值居中，回到第 40 分位以下再核对盈利和现金流。"};
+      if(pe>=60) return {...base,action:"暂停加仓",reason:pe>=80?
+        "估值进入最高两成，等盈利兑现。若样本扣非利润转负，再考虑减机动仓。":"估值分位偏高，即使价格低于年线也先不补。"};
+      if(pe>=40) return {...base,action:"持有底仓",reason:line?.weak?
+        "价格低于 60 日线和年线，但 PE 仍在中间区间。先持有，等 PE 回到第 40 分位以下。":
+        "估值居中，回到第 40 分位以下再核对盈利和现金流。"};
       if(!f.sound) return {...base,action:"等财报",reason:f.aligned?
         "分位虽低，样本利润或现金流仍偏弱，等下一份财报确认。":"缺少同一报告期的盈利和现金流数据，暂不加仓。"};
-      return {...base,action:pe<20?"分批补仓":"小额定投",tone:"add",
-        reason:"估值低于第 40 分位，样本扣非利润未下降、经营现金流覆盖净利。仅在低配时用闲钱补。"};
+      if(!line||date(id)!==close) return {...base,action:"等数据",reason:"缺少同日趋势和 PE 分位，暂缓新增。"};
+      if(line.hot) return {...base,action:"暂不追涨",reason:"PE 分位低，但价格进入偏热区。等价格回落后再看。"};
+      if(!fundsFlow.cap) return {...base,action:"暂停加仓",reason:fundsFlow.reason+"，本期保留资金。"};
+      const limited=pe>=20||line.weak||line.warm||line.bias>0||core&&(reference==null||reference>=80);
+      const budget=Math.min(limited?50:100,fundsFlow.cap);
+      return {...base,budget,action:budget===100?"分批补仓":"小额定投",tone:"add",
+        reason:"估值和样本财报符合补仓条件。"+(line.weak?"价格仍在 60 日线和年线下方，先用半份预算。":
+          core&&(reference==null||reference>=80)?"沪深300 估值偏高或缺失，A500 短样本只用半份预算。":
+          budget===50?"估值、趋势或资金面仍需留余量。":"只在低配时按计划分批补。")};
     }
+    if(peers) return [broad("000300","沪深300","hs300"),broad("000905","中证500","csi500")];
     function dividend(key,name,estimate){
       const id=key+"_dy",rateId="cn10y_yield",f=reports(key);
       // The fund look-through estimate is stamped on collection day, including holidays.
@@ -71,20 +110,31 @@ const Weekly = (() => {
       const paired=dy>0&&numeric(rate)&&rate>0&&rate<30&&date(rateId)===(estimate?close:date(id));
       const spread=paired?Math.round((dy-rate)*100)/100:null;
       const label=estimate?"估算股息率":"股息率";
-      const base={group:"income",name,summary:label+" "+(dy>0?dy.toFixed(2)+"%":"—"),
+      const line=trend(view,estimate?"515450":"515100");
+      const pe=estimate?null:percent(available("div100_pe_5y_pct"));
+      const base={group:"income",name,line,budget:0,summary:label+" "+(dy>0?dy.toFixed(2)+"%":"—"),
         details:[reading(id,label,dy>0?dy:null,dy?.toFixed(2)+"%"),
           reading(rateId,"十年国债收益率",rate,rate?.toFixed(2)+"%"),...f.details],
         note:estimate?"按 515450 披露持仓估算，日期为采集日，国债取 A 股收盘日。":"采用中证 930955 总股本股息率，国债取同日读数。",
         spread};
+      if(!estimate) base.details.push(reading("div100_pe_5y_pct","红利低波100 近五年 PE 分位",pe));
       if(!dy) return {...base,...unavailable};
+      if(!line) return {...base,action:"等行情",reason:"近 52 周区间或 250 日均线不完整。保留底仓，本月先不补。"};
+      if(line.hot) return {...base,action:"持有停投",reason:"价格已进入偏热区，暂停新增，保留原有份额。"+
+        (f.aligned&&f.yoy<0?"样本扣非利润也在下降，等分红持续性改善。":"")};
       if(dy<4) return {...base,action:"暂停加仓",reason:"股息率不足 4%，保留底仓，等待分红或估值改善。"};
-      if(!paired) return {...base,action:"核对利差",reason:"国债收益率与估值日期无法匹配，不据此追加。"};
+      if(!paired||date(rateId)!==close) return {...base,action:"核对利差",reason:"缺少收盘日对应的利差，暂不追加。"};
       if(dy<4.5||spread<2.8) return {...base,action:"持有底仓",reason:"股息率未达 4.5%，或相对国债的利差不足 2.8 个百分点。"};
-      if(!f.aligned||f.yoy<0) return {...base,action:"核实分红",declining:f.aligned&&f.yoy<0,reason:f.aligned?
+      if(!f.aligned||f.yoy<0) return {...base,action:"核实分红",reason:f.aligned?
         "样本扣非利润同比下降。先核实分红能否持续，暂不按高股息加仓。":"财报样本不完整，等盈利和现金流确认。"};
-      const action=!f.sound||dy<5?"小额定投":dy>=5.5&&spread>=3.8?"分批补仓":"按计划投";
-      return {...base,action,tone:"add",reason:f.sound?
-        "股息率和利差达到投入条件。两只红利共用一份预算，只补低配部分。":"非金融样本经营现金流低于净利，只考虑小额定投。"};
+      if(!fundsFlow.cap) return {...base,action:"暂停加仓",reason:fundsFlow.reason+"，先留现金。"};
+      const limits=[line.warm&&"价格偏高",line.weak&&"仍在 60 日线和年线下方",
+        pe>=80&&"五年 PE 分位偏高",!f.sound&&"样本现金流偏弱",dy<5&&"股息率未达 5%",
+        fundsFlow.cap===50&&fundsFlow.reason].filter(Boolean);
+      const budget=limits.length?50:100;
+      const action=budget===50?"小额定投":dy>=5.5&&spread>=3.8?"分批补仓":"按计划投";
+      return {...base,action,budget,tone:"add",reason:limits.length?
+        limits.join("、")+"，最多用该品种月度额度的一半。":"股息率、利差和财报均通过复核，按低配缺口投入。"};
     }
     function growth(key,name){
       const mainland=key!=="hstech",peId=key+"_pe_pct",pbId=key+"_pb_pct";
@@ -106,7 +156,7 @@ const Weekly = (() => {
       if(!mainland) return {...base,action:"观察",reason:"缺少同口径港股盈利与成交数据。只观察估值，不套用 A 股信号。"};
       return {...base,action:"持有观察",reason:"未同时出现两项减仓信号。科创、创业板、TMT、恒科和纳指合并检查集中度。"};
     }
-    return [broad(),dividend("div100",funds.low,false),dividend("sp_div50",funds.sp,true),
+    return [broad("000510",funds.core,"csi_a500"),dividend("div100",funds.low,false),dividend("sp_div50",funds.sp,true),
       growth("star50",funds.star),growth("chinext","创业板指"),growth("hstech",funds.tech),bondGuide(view)];
   }
 
@@ -168,16 +218,15 @@ const Weekly = (() => {
       cash:"不因低 PE 加码。先留现金，再看宽基和红利是否低配并满足条件。",
       next:row.name===funds.tech?"等同口径港股盈利和成交数据确认，再单独复核恒科。":
         "PE 分位达到 80%、样本扣非利润下降、科技成交拥挤，满足两项再分批减超配机动仓。"};
-    const income=group==="income",adding=tone==="add";
-    const cash=adding?(action==="按计划投"?"按原预算投入，不超过剩余配置缺口。":
-      action==="小额定投"?"低配时最多投入原定单期预算的一半，不超过缺口。":"低配时可先补缺口的 1/3，剩余两批等后续复核。"):
-      action==="放慢投入"?"暂停额外买入，不提前用下期预算。":"本期不追加，留在现金或短债，避免一次投入。";
-    return {
-      held:income?"两只红利合看目标占比，达标就持有。若超配，先停新增，避免两边同时补。":
-        "保留宽基底仓。若已达目标，停止补仓，不根据单日涨跌来回买卖。",
-      cash:cash+(adding&&income?"两只共用一次预算。":""),
-      next:income?"股息率至少 4.5%、利差至少 2.8 个百分点，且同季财报齐全、样本扣非利润不降，才考虑追加。":
-        "PE 分位低于 40%，且同季样本扣非利润不降、经营现金流覆盖净利时才补。达到 80% 且利润下降再减机动仓。"};
+    if(group==="income") return {
+      held:"两只红利合看目标，达标就持有。超配时停投，优先用新钱补其他低配资产，高位不自动清仓。",
+      cash:row.budget?"两只共用一次预算。这只最多用红利月预算的 "+row.budget/2+"%，扣除本月已投，且不超过低配缺口。":
+        "这只本月不再追加。未用额度留现金，不转投另一只。",
+      next:(row.line?.hot?"先等价格退出偏热区，再按月复核。":"")+
+        "股息率 ≥ 4.5%、利差 ≥ 2.8 个百分点、同季财报齐全且扣非利润不降，才结合价格和资金面恢复投入。"};
+    return {held:"保留宽基底仓。若已达目标，停止补仓，不根据单日涨跌来回买卖。",
+      cash:row.budget?"仅在低配时最多投入本期该宽基原预算的 "+row.budget+"%，不超过缺口。":"本期不追加，先留现金，不提前用下期预算。",
+      next:"PE 分位低于 40%，样本利润不降、现金流覆盖净利且价格未过热、资金面允许时才补。达到 80% 且利润下降再减机动仓。"};
   }
 
   function daily(view,all){
@@ -190,10 +239,13 @@ const Weekly = (() => {
       "周五核对现金储备和成长总仓位，避免重复买入同一类资产。";
     const title=risk.length?"保留底仓，分批降风险":add.length?"只补低配，不追涨":"权益持有，暂不加仓";
     const conflict=rows.find(r=>r!==focus&&r.action==="不抄底");
-    const dividends=rows.filter(r=>r.action==="核实分红");
+    const dividends=rows.filter(r=>r.group==="income");
+    const hot=dividends.filter(r=>r.line?.hot);
+    const amount=dividends.reduce((sum,r)=>sum+r.budget/2,0);
     const facts=risk.length?"复核机动仓　"+risk.map(r=>r.name).join("、"):
-      dividends.length===2&&dividends.every(r=>r.declining)?"两只红利的样本扣非利润均同比下降，先核实分红能否持续。":
-      dividends.length?dividends.map(r=>r.name).join("、")+"需核实分红持续性，暂缓追加。":
+      amount?"红利低配时本月最多投预算的 "+amount+"%，已投入部分要扣除。":
+      hot.length===2?"两只红利价格均偏高，本月暂停定投，保留底仓。":
+      dividends.some(r=>r.action==="核实分红")?"红利暂不新增，先核实分红能否持续。":
       conflict?conflict.name+" 的 PE 分位低、PB 分位高，先核实盈利。":"先留足现金，科技与成长合并看仓位。";
     return {title,reason:focus.name+" · "+focus.summary+"。"+focus.reason,check,facts};
   }
@@ -274,7 +326,7 @@ const Weekly = (() => {
     const slice=values.slice(-1-period/step);
     return slice.map(([date,left,right])=>({date,left:100*(left/slice[0][1]-1),right:100*(right/slice[0][2]-1)}));
   }
-  return {read,plan,guide,instructions,allocation,series,history,funds,sign,pct,share,money,day,recent};
+  return {read,plan,guide,liquidity,instructions,allocation,series,history,funds,sign,pct,share,money,day,recent};
 })();
 if(typeof module!=="undefined") module.exports=Weekly;
 
