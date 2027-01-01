@@ -154,17 +154,39 @@ function chart(view){
   return el;
 }
 
-function brief(view,book,summary){
-  const p=Weekly.plan(view,book,summary);
+function brief(view,book,summary,rows){
+  const p=Weekly.plan(view,book,summary,rows);
   const amount=summary&&summary.buckets.attack+summary.amounts.growth;
   const prop=summary&&share(amount,summary.total);
   const why=book?.pending&&summary.recent&&view.valid&&amount>0?
     "科技与成长基金占 "+prop+"。还有交易在途，先保留现金，暂缓追加这类基金。":p.reason;
   return h("article",{class:"plan"},
-    h("div",{class:"between titlebar"},h("div",{class:"eyebrow"},h("i"),"本周计划"),button("判断依据 ›",()=>method(view),"text")),
+    h("div",{class:"between titlebar"},h("div",{class:"eyebrow"},h("i"),"每日参考"),button("判断依据 ›",()=>method(view),"text")),
     h("h1",null,p.title),h("p",{class:"reason"},why),
     view.valid&&p.facts&&h("p",{class:"evidence"},p.facts),
-    h("div",{class:"checkline"},h("strong",null,"下次复核"),h("span",null,p.check)));
+    h("div",{class:"checkline"},h("strong",null,view.valid&&view.friday&&!book?"周五复盘":"下次复核"),h("span",null,p.check)));
+}
+
+function guidePanel(view,rows){
+  function detail(row){
+    popup(row.name+" · "+row.action,h("p",null,row.reason),
+      isNum(row.spread)&&note("股息率减十年国债收益率",sign(row.spread,2," 个百分点")),
+      row.note&&sub(row.note),
+      row.details.map(item=>{
+        const m=view.metrics[item.id];
+        const cover=/权重覆盖([\d.]+)%/.exec(m?.raw_excerpt||"");
+        return h("div",{class:"observation"},note(item.label,item.text),
+          sub(m?.as_of||"日期待核",cover&&" · 样本权重 "+cover[1]+"%",m&&" · ",
+            m&&button("原始口径 ›",()=>metricDialog(view,item.id),"text")));
+      }),
+      row.details.some(item=>item.id.endsWith("_dpn_yoy"))&&sub("扣非净利同比取样本加权中位数，现金流仅含非金融样本。两者均不代表指数整体。"),
+      button("查看判断规则",()=>method(view),"text"));
+  }
+  return h("section",{class:"guide","aria-label":"分项参考"},
+    head("分项参考",h("small",null,"PE、PB 均为历史分位")),
+    rows.map(row=>h("button",{type:"button",class:"signal "+(row.tone||""),onclick:()=>detail(row)},
+      h("span",null,row.name),h("small",null,row.summary),h("strong",null,row.action),h("i",{"aria-hidden":"true"},"›"))),
+    sub("点开各行查看依据和日期。两只红利共用预算，科技与成长合并看仓位。"));
 }
 
 function portfolio(view,book,s,actions){
@@ -178,7 +200,7 @@ function portfolio(view,book,s,actions){
       item("样本 ETF 近两周估算净申购","nt_flow_2w_yi"," 亿元"),
       item("融资余额近 5 日变化","margin_5d_chg_yi"," 亿元"),
       item("南向近 5 日净买入","southbound_5d_yi"," 亿港元"),
-      sub("申赎按份额变化估算，无法识别买卖方。"));
+      sub("ETF 申赎按份额变化估算，无法确认国家队买卖。资金流仅供观察。"));
     if(actions){
       el.append(h("div",{class:"load"},h("h2",null,"我的组合"),sub("导入持仓后查看占比与集中度，数据仅在本页处理。"),
         button("导入持仓",actions.load,"primary"),button("手工填写",actions.edit)));
@@ -246,7 +268,7 @@ function metricDialog(view,initial=""){
         coverage&&Number(coverage[1])<100&&sub("样本覆盖指数权重 "+coverage[1]+"%，仅代表部分成分股。"),
         readable(m.formula)&&h("p",null,m.formula),
         readable(m.raw_excerpt)&&h("p",null,m.raw_excerpt),
-        !valid&&sub("缺失、缓存或日期异常的读数不参与本周判断。"));
+        !valid&&sub("缺失、缓存或日期异常的读数不参与当日判断。"));
     }));
     if(!items.length) list.append(sub("没有匹配的指标。"));
   }
@@ -261,7 +283,8 @@ function fundDetail(view,key){
   popup(funds[key],sub(link("基金 "+(x.code||""),x.nav_source)," · 净值日 ",x.nav_date||"—"),
     note("近 5 期",delta(x.gain_5)),note("近 20 期",delta(x.gain)),note("距近 120 期高点",delta(x.drawdown)),
     sub("用日涨跌幅复合计算。距高点按期末对区间最高累计净值计算，最大回撤另需比较所有历史峰谷。"),
-    key!=="bond"&&[h("h3",null,"跟踪指数估值"),sub(link("估值来源",x.source)," · ",x.valuation_date||"日期缺失"),
+    key!=="bond"&&!x.valuation_date&&sub("补充估值源暂缺，主要指标见首页分项参考。"),
+    key!=="bond"&&x.valuation_date&&[h("h3",null,"跟踪指数估值 · 补充口径"),sub(link("估值来源",x.source)," · ",x.valuation_date),
       note("市盈率",currency(x.pe,2," 倍")),note("市净率",currency(x.pb,2," 倍")),note("股息率",currency(x.dy,2,"%"))],
     corr.length>0&&[h("h3",null,"日收益相关性"),table(["对照基金","相关系数","匹配期数","截至"],corr.map(p=>
       [funds[p.left===key?p.right:p.left],currency(p.value,2),p.count,p.end])),
@@ -306,19 +329,23 @@ function market(view){
   return h("section",{id:"market",class:"panel"},head("市场数据",tabs),pane);
 }
 function method(view){
-  const flows=view.metrics.nt_flow_2w_yi,margin=view.metrics.margin_5d_chg_yi;
   const offline=Boolean(document.querySelector("#snapshot"));
-  popup("判断依据",h("h3",null,"数据有效期"),
-    h("p",null,"周报或中证A500行情超过 7 天，只展示历史数据。"),
+  popup("判断依据",h("h3",null,"底仓与机动仓"),
+    h("p",null,"先留足现金和短债。周五复核偏离目标的部分，估值过热时分批减机动仓，保留长期底仓。ETF 申赎与融资变化只作背景。"),
     offline&&h("p",null,"持仓超过 7 天，先更新数据。有在途交易先核对到账金额。现金低于已设储备时，优先补足储备。"),
-    h("h3",null,"资金指标"),
-    note("样本 ETF 近两周估算净申购",sign(view.flow,1," 亿元")),
-    sub(flows?.as_of||"日期缺失"," · ",link("份额来源",flows?.source_url)," · 按份额增减和区间均价估算。"),
-    note("融资余额近 5 日变化",sign(view.margin,1," 亿元")),
-    sub(margin?.as_of||"日期缺失"," · ",link("融资来源",margin?.source_url)," · 区间末与 5 个交易日前的差额。"),
-    h("p",null,"两个指标的周期和资金来源不同。任一缺失或距 A500 收盘日超过 3 天，暂停市场判断。未同时为正时，按本页的保守规则暂缓追加权益。"),
-    h("p",null,"两项都为正时，继续观察资金回流能否持续。该规则只提示复核，无法识别市场底部或预测收益。"),
-    button("查看原始指标",()=>metricDialog(view,"资金")));
+    h("h3",null,"A500 · 估值与盈利"),
+    h("p",null,"PE 分位低于 20% 分批补，20% 至 40% 小额投。两档均要求同季样本扣非利润同比不降、经营现金流覆盖净利。40% 起持有，60% 起放慢，80% 起停加，若扣非利润下降再分批减。"),
+    sub("从 2024 年 9 月发布起计算，历史较短。财报仅代表样本。"),
+    h("h3",null,"红利低波 · 股息率与国债利差"),
+    h("p",null,"股息率低于 4% 停加，4% 起持有，4.5% 起小额投，5% 起按计划投，5.5% 起可分批补。新增要求利差至少 2.8 个百分点，分批补要求至少 3.8 个百分点。"),
+    h("p",null,"财报不齐或样本扣非利润下降，先核实分红。非金融样本经营现金流低于净利，最多小额投入。"),
+    h("h3",null,"成长 · 防止估值透支"),
+    h("p",null,"科创和创业板看三项。PE 分位达到 80%、样本扣非利润下降、成交拥挤。满足两项才分批减机动仓。PE 分位低于 20% 且 PB 分位达到 80% 时，警惕盈利高点。"),
+    sub("拥挤要求同日全 A 五日均量分位达到 80%，且 TMT 五日成交占比超过 40%。恒科仅看估值。纳指与其他科技仓合并检查集中度。"),
+    h("h3",null,"数据有效期"),
+    h("p",null,"生成日或 A500 行情超过 7 天暂停判断。市场读数最多落后收盘 3 天，财报期末距收盘最多 190 天。南方红利50 用披露持仓估算，休市沿用最近收盘。"),
+    sub("阈值用于复盘，尚未验证预测能力。缺失项不按零计算。"),
+    button("查看原始指标",()=>metricDialog(view)));
 }
 function bindTheme(){
   const root=document.documentElement;
@@ -353,16 +380,18 @@ async function main(){
     const view=Weekly.read(data,today),s=book&&Rotation.summarize(book,today);
     currentChart?.release();
     currentChart=chart(view);
-    const context=embedded?(book?"持仓 "+book.asOf:"未导入持仓"):"市场周报 · 每周五更新";
+    const rows=Weekly.guide(view);
+    const context=embedded?(book?"持仓 "+book.asOf:"未导入持仓"):"每日 20:30 更新 · 周五复盘";
     const footer=h("footer",null,h("span",null,"生成于 "+(view.published||"日期待核")+" · 仅供复盘，不连接交易账户"),
 
       button("全部指标与来源",()=>metricDialog(view),"text"));
     app.replaceChildren(...(embedded?[picker]:[]),notice,
-      h("div",{id:"overview",class:"meta"},h("span",null,"行情截至 ",h("b",null,view.close||"待核"),
+      h("div",{id:"overview",class:"meta"},h("span",null,view.valid&&view.close<today?"沿用 ":"A 股 ",h("b",null,view.close||"待核")," 收盘",
         !view.valid&&h("strong",{class:"alert"},data.demo?"演示":"待更新")),
         h("span",null,context)),
-      h("div",{class:"hero"},brief(view,book,s),currentChart),
-      h("div",{class:"columns"},portfolio(view,book,s,embedded?actions:null),market(view)),footer);
+      h("div",{class:"hero"},brief(view,book,s,rows),guidePanel(view,rows)),
+      h("div",{class:"columns"},portfolio(view,book,s,embedded?actions:null),market(view)),
+      h("details",{class:"panel comparison"},h("summary",null,"基金走势对比"),currentChart),footer);
   }
   function apply(next){
     book=next;
@@ -407,7 +436,7 @@ async function main(){
     if(location.hash==="#strategy")method(Weekly.read(data,today));
   }catch(err){
     console.error(err);
-    app.replaceChildren(h("p",{role:"alert",class:"empty"},"周报未能载入。请检查公开数据，或打开单文件离线版。",button("重试",()=>location.reload())));
+    app.replaceChildren(h("p",{role:"alert",class:"empty"},"每日参考未能载入。请检查公开数据，或打开单文件离线版。",button("重试",()=>location.reload())));
   }
 }
 main();

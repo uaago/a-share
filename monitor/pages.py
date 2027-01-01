@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import os
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,17 +16,35 @@ ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT = "site/data/latest.json"
 
 
+def has_valuation(metrics, close):
+    """Use direct series independently of the optional fund comparison site."""
+    keys = {"csi_a500_pe_hist_pct", "div100_dy", "sp_div50_dy",
+            "star50_pe_pct", "chinext_pe_pct", "hstech_pe_pct"}
+    for item in metrics:
+        key, value = item.get("id"), item.get("value")
+        if key not in keys or item.get("status") != "live" or type(value) not in (int, float):
+            continue
+        try:
+            lag = (date.fromisoformat(close) - date.fromisoformat(item.get("as_of"))).days
+        except (TypeError, ValueError):
+            continue
+        if 0 <= lag <= 3 and 0 <= value <= 100 and (value or not key.endswith("_dy")):
+            return True
+    return False
+
+
 def validate(payload):
     if payload.get("demo") or payload.get("schema") != 1:
         raise ValueError("看板格式不匹配或为演示数据")
     core = {item["code"] for item in payload["indices"] if item.get("as_of") and (item.get("price") or 0) > 0}
-    if not {"000300", "000985"}.issubset(core):
-        raise ValueError("沪深300或中证全指缺失，保留上次发布")
+    if not {"000300", "000985", "000510"}.issubset(core):
+        raise ValueError("沪深300、中证全指或中证A500缺失，保留上次发布")
     if not any(item["status"] == "live" and item["value"] is not None and math.isfinite(item["value"])
                for item in payload["metrics"]):
         raise ValueError("没有有效实时指标，保留上次发布")
-    if not any(asset.get("valuation_date") for asset in payload.get("rotation", {}).get("assets", {}).values()):
-        raise ValueError("五个指数估值均不可用，保留上次发布")
+    close = next(item["as_of"] for item in payload["indices"] if item["code"] == "000510")
+    if not payload.get("rotation", {}).get("assets") or not has_valuation(payload["metrics"], close):
+        raise ValueError("每日参考缺少有效估值数据，保留上次发布")
     # A data-only snapshot needs no legacy cards. If included for the archive,
     # keep checking both card sets so an incomplete legacy feed is not published.
     if payload.get("strategy_version") in ("3.0", "3.1") and (
@@ -112,7 +131,7 @@ def main(argv=None):
     if args.snapshot:
         payload = snapshot
     else:
-        label = "GitHub 每周更新" if os.environ.get("GITHUB_EVENT_NAME") == "schedule" else (
+        label = "GitHub 每日更新" if os.environ.get("GITHUB_EVENT_NAME") == "schedule" else (
             "GitHub 按需更新" if os.environ.get("GITHUB_ACTIONS") == "true" else "本地更新"
         )
         # 先在临时目录构建，避免估值采集失败时覆盖可用看板。

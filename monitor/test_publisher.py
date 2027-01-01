@@ -114,6 +114,21 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(payload)
 
+    def test_daily_reference_survives_optional_valuation_outage(self):
+        payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+        close = next(item["as_of"] for item in payload["indices"] if item["code"] == "000510")
+        payload["rotation"] = {"assets": {"core": {"code": "022455"}}}
+        metric = {"id": "csi_a500_pe_hist_pct", "value": 0, "as_of": close, "status": "live"}
+        payload["metrics"] = [metric]
+        validate(payload)
+        for bad in ({"as_of": "2020-01-01"}, {"status": "cache"}, {"value": 101},
+                    {"id": "nt_flow_2w_yi"}, {"as_of": "2099-01-01"}, {"id": "div100_dy"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate({**payload, "metrics": [{**metric, **bad}]})
+        payload["indices"] = [item for item in payload["indices"] if item["code"] != "000510"]
+        with self.assertRaisesRegex(ValueError, "A500"):
+            validate(payload)
+
     def test_portable_dashboard_needs_no_scorecards_or_personal_data(self):
         payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
         data = weekly_snapshot({**payload, "positions": [{"name": "private"}]})
@@ -187,6 +202,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_write_site_files_and_archive_pruning(self):
         payload = build_site_payload(_report())
+        payload["generated_at"] = datetime.now(LOCAL_TZ).isoformat()
         with tempfile.TemporaryDirectory() as tmp:
             site = Path(tmp) / "site"
             old = site / "data" / "archive" / "2000-01-01.json"
@@ -201,9 +217,10 @@ class PublisherTests(unittest.TestCase):
                 digest = hashlib.sha256((site / asset).read_text("utf-8").encode("utf-8")).hexdigest()[:12]
                 self.assertIn(f'"{asset}?v={digest}"', html)
             self.assertTrue((site / "index.html").exists() and (site / ".nojekyll").exists())
-            self.assertTrue((site / "data" / "archive" / "2026-11-26.json").exists())
+            current = old.parent / (payload["generated_at"][:10] + ".json")
+            self.assertTrue(current.exists())
             self.assertFalse(old.exists())
-            self.assertNotIn("history", json.loads((site / "data/archive/2026-11-26.json").read_text("utf-8")))
+            self.assertNotIn("history", json.loads(current.read_text("utf-8")))
 
     def test_publish_commits_and_pushes_to_bare_remote(self):
         payload = build_site_payload(_report())
