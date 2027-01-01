@@ -156,6 +156,9 @@ function chart(view){
 
 function brief(view,book,summary,rows){
   const p=Weekly.plan(view,book,summary,rows);
+  const bond=rows.find(r=>r.group==="bond");
+  const bondText={rally:"目标内继续持有，新钱暂不追涨。",rising:"停止追加，超配部分再分批转短债。",
+    stabilized:"仅在低配时分批补，先留足现金。",hold:"维持原有配置，短期用钱留现金。"};
   const amount=summary&&summary.buckets.attack+summary.amounts.growth;
   const prop=summary&&share(amount,summary.total);
   const why=book?.pending&&summary.recent&&view.valid&&amount>0?
@@ -164,12 +167,38 @@ function brief(view,book,summary,rows){
     h("div",{class:"between titlebar"},h("div",{class:"eyebrow"},h("i"),"每日参考"),button("判断依据 ›",()=>method(view),"text")),
     h("h1",null,p.title),h("p",{class:"reason"},why),
     view.valid&&p.facts&&h("p",{class:"evidence"},p.facts),
+    !book&&view.valid&&bond?.state&&h("p",{class:"evidence bond-line"},h("strong",null,bond.name+"　"),bondText[bond.state]),
     h("div",{class:"checkline"},h("strong",null,view.valid&&view.friday&&!book?"周五复盘":"下次复核"),h("span",null,p.check)));
 }
 
-function guidePanel(view,rows){
+function bondEvidence(view,row){
+  const asset=view.levels.bond;
+  if(!row.periods) return sub("基金净值日 ",asset?.nav_date||"待核"," · ",link("基金资料", "https://www.gffunds.com.cn/funds/?fundcode=003376"));
+  const yieldText=v=>currency(v,4,"%");
+  const bp=v=>sign(v,2," bp");
+  const rates=row.periods.map(p=>[p.date,yieldText(p.y7),yieldText(p.y10)]);
+  if(row.d20) rates.push(["近 5 期变化",...row.d5.map(bp)],["近 20 期变化",...row.d20.map(bp)]);
+  return [
+    h("h3",null,"广发中债 7–10 年国开债指数 A"),
+    note("基金近 5 期 / 20 期涨跌",pct(row.gain5)+" / "+pct(row.gain20)),
+    sub(link("003376 基金资料","https://www.gffunds.com.cn/funds/?fundcode=003376")," · ",link("净值来源",asset.nav_source)," · 截至 "+asset.nav_date),
+    h("h3",null,"国开债到期收益率"),table(["净值日","7 年","10 年"],rates),
+    sub(link("中债国开债收益率曲线",asset.curve_source)," · 1 bp 为 0.01 个百分点。按基金净值日期对齐，空值表示当期未核实。"),
+    sub("收益率上行通常会压低债券价格。曲线利率和基金涨跌含义不同，长债也有回撤，不能替代应急现金。")
+  ];
+}
+
+function guidePanel(view,rows,book,summary){
   function detail(row){
-    popup(row.name+" · "+row.action,h("p",null,row.reason),
+    const steps=Weekly.instructions(row);
+    const personal=book&&view.valid?Weekly.plan(view,book,summary,rows):null;
+    popup(row.name+" · "+row.action,
+      personal&&sub("个人计划优先 · "+personal.title+"。"+personal.check),
+      h("p",null,row.reason),
+      h("dl",{class:"trade-steps"},[["已有仓位",steps.held],["新增资金",steps.cash],["改变条件",steps.next]].map(
+        ([label,detail])=>[h("dt",null,label),h("dd",null,detail)])),
+      (row.tone==="add"||row.tone==="risk"||row.state==="stabilized")&&sub("分批比例仅为示例，以目标缺口或超配额为基数。先留足现金，每次复核最多执行一批。"),
+      row.group==="bond"&&bondEvidence(view,row),
       isNum(row.spread)&&note("股息率减十年国债收益率",sign(row.spread,2," 个百分点")),
       row.note&&sub(row.note),
       row.details.map(item=>{
@@ -186,7 +215,7 @@ function guidePanel(view,rows){
     head("分项参考",h("small",null,"PE、PB 均为历史分位")),
     rows.map(row=>h("button",{type:"button",class:"signal "+(row.tone||""),onclick:()=>detail(row)},
       h("span",null,row.name),h("small",null,row.summary),h("strong",null,row.action),h("i",{"aria-hidden":"true"},"›"))),
-    sub("点开各行查看依据和日期。两只红利共用预算，科技与成长合并看仓位。"));
+    sub("点开各行查看已有仓位、新增资金和改变条件。两只红利共用预算。"));
 }
 
 function portfolio(view,book,s,actions){
@@ -283,6 +312,7 @@ function fundDetail(view,key){
   popup(funds[key],sub(link("基金 "+(x.code||""),x.nav_source)," · 净值日 ",x.nav_date||"—"),
     note("近 5 期",delta(x.gain_5)),note("近 20 期",delta(x.gain)),note("距近 120 期高点",delta(x.drawdown)),
     sub("用日涨跌幅复合计算。距高点按期末对区间最高累计净值计算，最大回撤另需比较所有历史峰谷。"),
+    key==="bond"&&bondEvidence(view,Weekly.guide(view).find(r=>r.group==="bond")),
     key!=="bond"&&!x.valuation_date&&sub("补充估值源暂缺，主要指标见首页分项参考。"),
     key!=="bond"&&x.valuation_date&&[h("h3",null,"跟踪指数估值 · 补充口径"),sub(link("估值来源",x.source)," · ",x.valuation_date),
       note("市盈率",currency(x.pe,2," 倍")),note("市净率",currency(x.pb,2," 倍")),note("股息率",currency(x.dy,2,"%"))],
@@ -342,6 +372,10 @@ function method(view){
     h("h3",null,"成长 · 防止估值透支"),
     h("p",null,"科创和创业板看三项。PE 分位达到 80%、样本扣非利润下降、成交拥挤。满足两项才分批减机动仓。PE 分位低于 20% 且 PB 分位达到 80% 时，警惕盈利高点。"),
     sub("拥挤要求同日全 A 五日均量分位达到 80%，且 TMT 五日成交占比超过 40%。恒科仅看估值。纳指与其他科技仓合并检查集中度。"),
+    h("h3",null,"7–10 年国开债 · 先看利率，再看净值"),
+    h("p",null,"对照 003376 的净值日期。7 年和 10 年国开债收益率近 20 期均下行至少 5 个基点且基金上涨，持有不追。"),
+    h("p",null,"若两端近 20 期均上行至少 10 个基点，近 5 期仍均上行且基金下跌，只减超配部分。近 5 期均不再上行且基金不跌，才考虑补低配。其他情况维持原配置。"),
+    sub("利率观察线与分批比例均为复盘示例，未做收益回测。曲线缺项或净值日未对齐时，暂停债券判断。"),
     h("h3",null,"数据有效期"),
     h("p",null,"生成日或 A500 行情超过 7 天暂停判断。市场读数最多落后收盘 3 天，财报期末距收盘最多 190 天。南方红利50 用披露持仓估算，休市沿用最近收盘。"),
     sub("阈值用于复盘，尚未验证预测能力。缺失项不按零计算。"),
@@ -389,7 +423,7 @@ async function main(){
       h("div",{id:"overview",class:"meta"},h("span",null,view.valid&&view.close<today?"沿用 ":"A 股 ",h("b",null,view.close||"待核")," 收盘",
         !view.valid&&h("strong",{class:"alert"},data.demo?"演示":"待更新")),
         h("span",null,context)),
-      h("div",{class:"hero"},brief(view,book,s,rows),guidePanel(view,rows)),
+      h("div",{class:"hero"},brief(view,book,s,rows),guidePanel(view,rows,book,s)),
       h("div",{class:"columns"},portfolio(view,book,s,embedded?actions:null),market(view)),
       h("details",{class:"panel comparison"},h("summary",null,"基金走势对比"),currentChart),footer);
   }

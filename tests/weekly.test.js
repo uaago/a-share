@@ -93,6 +93,56 @@ test("Growth requires two warnings, checks PB and keeps HK separate",()=>{
   assert.match(plan(data).title,/补低配/);
 });
 
+function withBond(old,week,last,level=101){
+  const dates=Array.from({length:21},(_,i)=>new Date(Date.parse(today)-(20-i)*86400000).toISOString().slice(0,10));
+  const levels=Array(21).fill(100);
+  levels[20]=level;
+  const curves=Object.fromEntries([old,week,last].map(([y7,y10],i)=>[dates[[0,15,20][i]],{y7,y10}]));
+  return {...fixture({csi_a500_pe_hist_pct:55}),rotation:{assets:{bond:{code:"003376",nav_date:today,dates,levels,curves}}}};
+}
+const bond=data=>Weekly.guide(Weekly.read(data,today)).find(r=>r.group==="bond");
+
+test("CDB yields are compared in bp on exact NAV dates and do not drive equities",()=>{
+  const rally=withBond([1.6131,1.6957],[1.5341,1.6183],[1.5417,1.622]);
+  assert.deepEqual(bond(rally).d20,[-7.14,-7.37]);
+  assert.deepEqual(bond(rally).d5,[0.76,0.37]);
+  assert.equal(bond(rally).state,"rally");
+  const pressure=withBond([1.4,1.6],[1.45,1.66],[1.5,1.7],99);
+  assert.equal(bond(pressure).state,"rising");
+  assert.match(Weekly.instructions(bond(pressure)).held,/超出目标/);
+  const stable=withBond([1.4,1.6],[1.51,1.7],[1.5,1.7],100);
+  assert.equal(bond(stable).state,"stabilized");
+  assert.match(Weekly.instructions(bond(stable)).cash,/缺口的 1\/3/);
+  assert.deepEqual(plan(stable),plan(pressure));
+  assert.equal(bond(withBond([1.4,1.6],[1.51,1.7],[1.5,1.7],99.998)).state,"hold");
+  assert.equal(bond(withBond([1.4,1.6],[1.51,1.7],[1.5,1.699])).state,"hold");
+});
+
+test("CDB guidance pauses on any missing date or yield, including if treasury data exists",()=>{
+  for(const edit of [
+    a=>delete a.curves[a.dates[15]],a=>a.curves[today].y7=null,a=>a.curves[today].y10=NaN,
+    a=>a.nav_date="2026-05-07",a=>a.code="003377",a=>a.dates.reverse(),a=>delete a.curves
+  ]){
+    const data=withBond([1.4,1.6],[1.51,1.7],[1.5,1.7]);
+    data.metrics.push({id:"cn10y_yield",as_of:today,status:"live",value:1.7});
+    edit(data.rotation.assets.bond);
+    assert.equal(bond(data).tone,"muted");
+    assert.match(Weekly.instructions(bond(data)).held,/暂不调仓/);
+  }
+});
+
+test("Every detail includes an action for holdings, new money and reassessment",()=>{
+  const rows=guide({csi_a500_pe_hist_pct:80,csi_a500_dpn_yoy:-1,div100_dy:4.6,cn10y_yield:1.5,
+    div100_dpn_yoy:3,div100_ocf_np:1,star50_pe_pct:6,star50_pb_pct:85});
+  assert.equal(rows.length,7);
+  for(const row of rows){
+    const {held,cash,next}=Weekly.instructions(row);
+    assert.ok(held&&cash&&next);
+  }
+  assert.match(Weekly.instructions(rows[0]).held,/超配机动仓/);
+  assert.match(Weekly.instructions(rows[1]).cash,/共用一次预算/);
+});
+
 test("Pending trades and cash constraints override flows. Each position is counted once",()=>{
   const input=Rotation.empty(today);
   input.pending=true;

@@ -6,10 +6,11 @@ import math
 import re
 import statistics
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from itertools import combinations
+from urllib.request import Request, urlopen
 
-from .http_client import http_get_text
+from .http_client import USER_AGENT, http_get_text
 from .models import LOCAL_TZ
 from .valuation import collect_valuations
 
@@ -18,6 +19,46 @@ FUNDS = {
     "core": "022455", "star": "011608", "tech": "012348",
     "low": "008114", "sp": "008163", "bond": "003376",
 }
+
+CDB_ID = "8a8b2ca037a7ca910137bfaa94fa5057"
+CDB_SOURCE = "https://yield.chinabond.com.cn/cbweb-mn/yield_main?locale=zh_CN"
+
+
+def parse_cdb_curve(text, day):
+    """Reject a different curve or a previous-day response on a market holiday."""
+    if ("中债国开债收益率曲线(到期)" not in text or "收益率(%)" not in text
+            or re.findall(r"ycDefIds=([a-zA-Z0-9]+)", text) != [CDB_ID]
+            or re.findall(r"workTime=([\d-]+)", text) != [day]):
+        raise ValueError("国开债曲线或日期不匹配")
+    result = {}
+    for term in (7, 10):
+        values = re.findall(rf"<td>\s*{term}(?:\.0+)?y\s*</td>\s*<td>\s*([\d.]+)\s*</td>", text)
+        if len(values) != 1 or not 0 < float(values[0]) < 30:
+            raise ValueError("国开债到期收益率异常")
+        result[f"y{term}"] = float(values[0])
+    return result
+
+
+def cdb_observations(dates):
+    """Match the yield curve to the fund's exact NAV dates, without forward fill."""
+    curves = {}
+    for offset in (0, 5, 20):
+        if len(dates) <= offset:
+            continue
+        day = dates[-1-offset]
+        if date.fromisoformat(day) > datetime.now(LOCAL_TZ).date():
+            continue
+        url = ("https://yield.chinabond.com.cn/cbweb-mn/yc/ycDetail?"
+               f"ycDefIds={CDB_ID}&&zblx=txy&&workTime={day}&&dxbj=0&&qxlx=0"
+               "&&yqqxN=N&&yqqxK=K&&wrjxCBFlag=0&locale=zh_CN")
+        try:
+            # The public standard-tenor table accepts POST with an empty body.
+            req = Request(url, data=b"", headers={"User-Agent": USER_AGENT, "Referer": CDB_SOURCE})
+            with urlopen(req, timeout=10) as response:
+                curves[day] = parse_cdb_curve(response.read().decode("utf-8"), day)
+        except (OSError, ValueError) as exc:
+            logging.warning("国开债曲线 %s 暂缺 (%s)", day, type(exc).__name__)
+    return {"curves": curves, "curve_source": CDB_SOURCE}
 
 
 def parse_nav(text, code):
@@ -83,6 +124,8 @@ def collect_rotation():
             text = http_get_text(f"https://fund.eastmoney.com/pingzhongdata/{code}.js", retries=2)
             returns = parse_nav(text, code)
             facts.update(summarize_returns(returns))
+            if key == "bond" and facts.get("dates"):
+                facts.update(cdb_observations(facts["dates"]))
         except Exception as error:
             logging.warning("%s 净值不可用 (%s)", key, type(error).__name__)
         facts.update(valuations.get(key, {}))
