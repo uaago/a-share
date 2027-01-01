@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import patch
 
 from .providers import (_fetch_csindex_perf_history, _fetch_em_kline, _fetch_tencent_kline,
-                        _pe_history, collect_index_snapshots, price_windows)
+                        _pe_history, collect_corporate_fundamentals_metrics,
+                        collect_index_snapshots, price_windows)
 
 
 class PriceWindowTests(unittest.TestCase):
@@ -77,3 +78,26 @@ class PriceWindowTests(unittest.TestCase):
         self.assertEqual((row.ma180, row.ma20, row.close_5d_ago), (1.1695, 1.2495, 1.254))
         fetch.return_value = (bars[-179:], "source")
         self.assertIsNone(collect_index_snapshots(config)[0][0].ma180)
+
+    @patch("monitor.providers._fetch_kline_resilient", side_effect=TimeoutError)
+    @patch("monitor.providers._fetch_tencent_snapshots")
+    def test_undated_quote_cannot_claim_collection_day_as_close(self, fetch, _):
+        fetch.return_value = ({"sh515450": {"price": 1.55, "change_pct": 0, "change_val": 0}}, "url")
+        row = collect_index_snapshots([{"secid": "1.515450", "tx": "sh515450", "name": "ETF"}])[0][0]
+        self.assertEqual(row.as_of, "")
+        self.assertIsNone(row.range_52w)
+
+    @patch("monitor.providers._detect_latest_financial_report_date", return_value=("2026-09-30", 1000, ""))
+    @patch("monitor.providers._fetch_csindex_close_weights", return_value=("", [], ""))
+    @patch("monitor.providers.http_get_text", return_value="")
+    @patch("monitor.providers._fetch_em_financial_rows_by_codes", side_effect=TimeoutError)
+    @patch("monitor.providers.http_get_json")
+    def test_unavailable_cashflows_leave_income_metrics_intact(self, get, *_):
+        get.return_value = {"result": {"data": [{"SECURITY_CODE": "600000", "TOI_RATIO": 0,
+                                                "DPN_RATIO": -2.5}]}}
+        metrics, warnings = {}, []
+        collect_corporate_fundamentals_metrics(metrics, [], warnings)
+        self.assertTrue(warnings)
+        self.assertEqual(metrics["corp_dpn_yoy_med"].value, -2.5)
+        self.assertEqual(metrics["corp_rev_yoy_med"].value, 0)
+        self.assertNotIn("corp_ocf_np_ratio", metrics)

@@ -43,6 +43,18 @@ def validate(payload):
                for item in payload["metrics"]):
         raise ValueError("没有有效实时指标，保留上次发布")
     close = next(item["as_of"] for item in payload["indices"] if item["code"] == "000510")
+    # A quote without its dated history cannot establish a session or a buy signal.
+    prices = {item["code"]: item for item in payload["indices"]}
+    for code in ("000510", "000300", "000905", "515100", "515450"):
+        row = prices.get(code, {})
+        window = row.get("range_52w") or {}
+        fields = ["ma60", "ma250"]
+        if code in ("515100", "515450"):
+            fields.extend(("ma180", "ma20", "close_5d_ago"))
+        if (row.get("as_of") != close or (window.get("count") or 0) < 200
+                or window.get("position_pct") is None or row.get("bias_ma250_pct") is None
+                or not all((row.get(field) or 0) > 0 for field in fields)):
+            raise ValueError(f"{code} 缺少同日价格区间或均线，保留上次发布")
     if not payload.get("rotation", {}).get("assets") or not has_valuation(payload["metrics"], close):
         raise ValueError("每日参考缺少有效估值数据，保留上次发布")
     # A data-only snapshot needs no legacy cards. If included for the archive,

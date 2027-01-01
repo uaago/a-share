@@ -114,6 +114,19 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(payload)
 
+    def test_daily_reference_requires_dated_histories_for_dividends_and_broad_indices(self):
+        for code, field in (("515450", "ma180"), ("515100", "close_5d_ago"),
+                            ("000300", "range_52w"), ("000905", "ma250"), ("000510", "ma60")):
+            payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+            row = next(item for item in payload["indices"] if item["code"] == code)
+            row[field] = None
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, code):
+                validate(payload)
+        payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
+        next(item for item in payload["indices"] if item["code"] == "515450")["as_of"] = "2000-01-01"
+        with self.assertRaisesRegex(ValueError, "同日"):
+            validate(payload)
+
     def test_daily_reference_survives_optional_valuation_outage(self):
         payload = json.loads((TEMPLATE_DIR / "data/latest.json").read_text(encoding="utf-8"))
         close = next(item["as_of"] for item in payload["indices"] if item["code"] == "000510")

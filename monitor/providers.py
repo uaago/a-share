@@ -680,7 +680,8 @@ def collect_index_snapshots(
 
         ma5 = ma20 = ma60 = ma250 = bias250 = gain20 = gain60 = None
         below_ma20 = None
-        as_of = kl[-1][0] if kl else datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+        # The time of retrieval can fall on a weekend or exchange holiday.
+        as_of = kl[-1][0] if kl else ""
         closes = [row[1] for row in kl]
         if len(closes) >= 5:
             ma5 = round(sum(closes[-5:]) / 5.0, 2)
@@ -3416,9 +3417,7 @@ def collect_corporate_fundamentals_metrics(
         ap_tril = stats["total_ap_trillion"]
         fcf_yi = stats["fcf_total_yi"]
 
-        def _add_fund(mid: str, name: str, val: float | None, unit: str, fmt: str, api_u: str, formula: str, excerpt: str) -> None:
-            if val is None:
-                return
+        def _add_fund(mid: str, name: str, val: float, unit: str, fmt: str, api_u: str, formula: str, excerpt: str) -> None:
             metrics[mid] = MetricPoint(
                 metric_id=mid,
                 category="fundamentals",
@@ -3438,83 +3437,94 @@ def collect_corporate_fundamentals_metrics(
                 ),
             )
 
-        _add_fund(
-            "corp_rev_yoy_med",
-            f"非金融龙头营收同比中位数 ({period_label})",
-            stats["rev_yoy_med"], "%", f"{stats['rev_yoy_med']:+.2f}%", top_inc_url,
-            f"剔除银行/保险/证券后的前{n_samp}大营收A股公司营业总收入同比增速(TOI_RATIO)中位数",
-            f"{period_label}: 营收中位={stats['rev_yoy_med']:+.2f}%, 正增长占比={stats['rev_pos_ratio']}%",
-        )
-        _add_fund(
-            "corp_np_yoy_med",
-            f"非金融龙头归母净利同比中位数 ({period_label})",
-            stats["np_yoy_med"], "%", f"{stats['np_yoy_med']:+.2f}%", top_inc_url,
-            f"前{n_samp}家非金融龙头归母净利润同比增速(PARENT_NETPROFIT_RATIO)中位数",
-            f"{period_label}: 归母净利中位={stats['np_yoy_med']:+.2f}%, 正增长占比={stats['np_pos_ratio']}%",
-        )
-        _add_fund(
-            "corp_dpn_yoy_med",
-            f"非金融龙头扣非净利同比中位数 ({period_label})",
-            stats["dpn_yoy_med"], "%", f"{stats['dpn_yoy_med']:+.2f}%", top_inc_url,
-            f"剔除非经常性损益后的扣非归母净利同比(DPN_RATIO)中位数（校验真实主业盈利，防补贴/投资收益粉饰）",
-            f"{period_label}: 扣非中位={stats['dpn_yoy_med']:+.2f}%, 正增长占比={stats['dpn_pos_ratio']}%",
-        )
-        _add_fund(
-            "corp_dpn_pos_ratio",
-            f"扣非净利正增长公司占比 ({period_label})",
-            stats["dpn_pos_ratio"], "%", f"{stats['dpn_pos_ratio']:.1f}%", top_inc_url,
-            f"前{n_samp}家非金融龙头中扣非归母净利同比 > 0% 的公司占比（真实盈利修复广度）",
-            f"{period_label}: 扣非正增长占比={stats['dpn_pos_ratio']:.1f}% (n={n_samp})",
-        )
-        _add_fund(
-            "corp_ocf_np_ratio",
-            f"非金融龙头整体净现比 OCF/NP ({period_label})",
-            stats["ocf_np_ratio"], "x", f"{stats['ocf_np_ratio']:.2f}x", cf_api_url,
-            "Σ经营活动现金流净额 / Σ归母净利润（≥1.0x 表示账面利润收回真现金；并附个股中位数校验）",
-            f"{period_label}: 整体净现比={stats['ocf_np_ratio']:.2f}x, 个股中位={stats['ocf_np_med']}x (匹配{stats['matched_cf_count']}家)",
-        )
-        _add_fund(
-            "corp_fcf_np_ratio",
-            f"非金融龙头自由现金流/净利 FCF/NP ({period_label})",
-            stats["fcf_np_ratio"], "x", f"{stats['fcf_np_ratio']:.2f}x", cf_api_url,
-            "Σ(经营现金流净额 − 购建长期资产支出CapEx) / Σ归母净利润（检验扣除内卷扩产后是否给股东留真钱）",
-            f"{period_label}: FCF/净利={stats['fcf_np_ratio']:.2f}x, 合计FCF={fcf_yi:,.1f}亿, 正FCF占比={stats['fcf_pos_ratio']}%",
-        )
-        _add_fund(
-            "corp_fcf_pos_ratio",
-            f"正自由现金流公司占比 ({period_label})",
-            stats["fcf_pos_ratio"], "%", f"{stats['fcf_pos_ratio']:.1f}%", cf_api_url,
-            "经营现金流减去资本开支后自由现金流 FCF > 0 的非金融龙头占比",
-            f"{period_label}: 正FCF公司占比={stats['fcf_pos_ratio']:.1f}% (匹配{stats['matched_cf_count']}家)",
-        )
-        _add_fund(
-            "corp_ar_yoy_med",
-            f"非金融龙头应收账款同比中位数 ({period_label})",
-            stats["ar_yoy_med"], "%", f"{stats['ar_yoy_med']:+.2f}%", bal_api_url,
-            "资产负债表应收账款同比增速(ACCOUNTS_RECE_RATIO)中位数（追踪产业链“白条”扩张速度）",
-            f"{period_label}: 应收同比中位={stats['ar_yoy_med']:+.2f}%, 应付同比中位={stats['ap_yoy_med']}%, 样本应收合计={ar_tril}万亿 / 应付合计={ap_tril}万亿",
-        )
-        _add_fund(
-            "corp_ar_rev_gap",
-            f"应收−营收增速剪刀差中位数 · 白条温度计 ({period_label})",
-            stats["ar_rev_gap_med"], "pct", f"{stats['ar_rev_gap_med']:+.2f} pct", bal_api_url,
-            "个股(应收账款同比 − 营收同比)中位数（正值越大说明越靠打白条/赊账撑营收，利润含金量越低）",
-            f"{period_label}: 应收−营收剪刀差={stats['ar_rev_gap_med']:+.2f}pct, 应收快于营收>3pct公司占{stats['ar_worse_ratio']}% (n={stats['matched_ar_count']})",
-        )
-        _add_fund(
-            "corp_dso_days",
-            f"非金融龙头应收账款周转天数 DSO ({period_label})",
-            stats["dso_days_med"], "天", f"{stats['dso_days_med']:.1f} 天", bal_api_url,
-            f"(期末应收账款 / 当期营业总收入) × {period_days}天 中位数（衡量下游回款速度）",
-            f"{period_label}({period_days}天口径): DSO中位={stats['dso_days_med']:.1f}天, 合计应收={ar_tril}万亿元",
-        )
-        _add_fund(
-            "corp_dpo_days",
-            f"非金融龙头应付账款周转天数 DPO ({period_label})",
-            stats["dpo_days_med"], "天", f"{stats['dpo_days_med']:.1f} 天", bal_api_url,
-            f"(期末应付账款 / 当期营业成本) × {period_days}天 中位数（衡量产业链向上游压款/账期拖长程度）",
-            f"{period_label}({period_days}天口径): DPO中位={stats['dpo_days_med']:.1f}天, 合计应付={ap_tril}万亿元",
-        )
+        if stats["rev_yoy_med"] is not None:
+            _add_fund(
+                "corp_rev_yoy_med",
+                f"非金融龙头营收同比中位数 ({period_label})",
+                stats["rev_yoy_med"], "%", f"{stats['rev_yoy_med']:+.2f}%", top_inc_url,
+                f"剔除银行/保险/证券后的前{n_samp}大营收A股公司营业总收入同比增速(TOI_RATIO)中位数",
+                f"{period_label}: 营收中位={stats['rev_yoy_med']:+.2f}%, 正增长占比={stats['rev_pos_ratio']}%",
+            )
+        if stats["np_yoy_med"] is not None:
+            _add_fund(
+                "corp_np_yoy_med",
+                f"非金融龙头归母净利同比中位数 ({period_label})",
+                stats["np_yoy_med"], "%", f"{stats['np_yoy_med']:+.2f}%", top_inc_url,
+                f"前{n_samp}家非金融龙头归母净利润同比增速(PARENT_NETPROFIT_RATIO)中位数",
+                f"{period_label}: 归母净利中位={stats['np_yoy_med']:+.2f}%, 正增长占比={stats['np_pos_ratio']}%",
+            )
+        if stats["dpn_yoy_med"] is not None:
+            _add_fund(
+                "corp_dpn_yoy_med",
+                f"非金融龙头扣非净利同比中位数 ({period_label})",
+                stats["dpn_yoy_med"], "%", f"{stats['dpn_yoy_med']:+.2f}%", top_inc_url,
+                f"剔除非经常性损益后的扣非归母净利同比(DPN_RATIO)中位数（校验真实主业盈利，防补贴/投资收益粉饰）",
+                f"{period_label}: 扣非中位={stats['dpn_yoy_med']:+.2f}%, 正增长占比={stats['dpn_pos_ratio']}%",
+            )
+        if stats["dpn_pos_ratio"] is not None:
+            _add_fund(
+                "corp_dpn_pos_ratio",
+                f"扣非净利正增长公司占比 ({period_label})",
+                stats["dpn_pos_ratio"], "%", f"{stats['dpn_pos_ratio']:.1f}%", top_inc_url,
+                f"前{n_samp}家非金融龙头中扣非归母净利同比 > 0% 的公司占比（真实盈利修复广度）",
+                f"{period_label}: 扣非正增长占比={stats['dpn_pos_ratio']:.1f}% (n={n_samp})",
+            )
+        if stats["ocf_np_ratio"] is not None:
+            _add_fund(
+                "corp_ocf_np_ratio",
+                f"非金融龙头整体净现比 OCF/NP ({period_label})",
+                stats["ocf_np_ratio"], "x", f"{stats['ocf_np_ratio']:.2f}x", cf_api_url,
+                "Σ经营活动现金流净额 / Σ归母净利润（≥1.0x 表示账面利润收回真现金；并附个股中位数校验）",
+                f"{period_label}: 整体净现比={stats['ocf_np_ratio']:.2f}x, 个股中位={stats['ocf_np_med']}x (匹配{stats['matched_cf_count']}家)",
+            )
+        if stats["fcf_np_ratio"] is not None:
+            _add_fund(
+                "corp_fcf_np_ratio",
+                f"非金融龙头自由现金流/净利 FCF/NP ({period_label})",
+                stats["fcf_np_ratio"], "x", f"{stats['fcf_np_ratio']:.2f}x", cf_api_url,
+                "Σ(经营现金流净额 − 购建长期资产支出CapEx) / Σ归母净利润（检验扣除内卷扩产后是否给股东留真钱）",
+                f"{period_label}: FCF/净利={stats['fcf_np_ratio']:.2f}x, 合计FCF={fcf_yi:,.1f}亿, 正FCF占比={stats['fcf_pos_ratio']}%",
+            )
+        if stats["fcf_pos_ratio"] is not None:
+            _add_fund(
+                "corp_fcf_pos_ratio",
+                f"正自由现金流公司占比 ({period_label})",
+                stats["fcf_pos_ratio"], "%", f"{stats['fcf_pos_ratio']:.1f}%", cf_api_url,
+                "经营现金流减去资本开支后自由现金流 FCF > 0 的非金融龙头占比",
+                f"{period_label}: 正FCF公司占比={stats['fcf_pos_ratio']:.1f}% (匹配{stats['matched_cf_count']}家)",
+            )
+        if stats["ar_yoy_med"] is not None:
+            _add_fund(
+                "corp_ar_yoy_med",
+                f"非金融龙头应收账款同比中位数 ({period_label})",
+                stats["ar_yoy_med"], "%", f"{stats['ar_yoy_med']:+.2f}%", bal_api_url,
+                "资产负债表应收账款同比增速(ACCOUNTS_RECE_RATIO)中位数（追踪产业链“白条”扩张速度）",
+                f"{period_label}: 应收同比中位={stats['ar_yoy_med']:+.2f}%, 应付同比中位={stats['ap_yoy_med']}%, 样本应收合计={ar_tril}万亿 / 应付合计={ap_tril}万亿",
+            )
+        if stats["ar_rev_gap_med"] is not None:
+            _add_fund(
+                "corp_ar_rev_gap",
+                f"应收−营收增速剪刀差中位数 · 白条温度计 ({period_label})",
+                stats["ar_rev_gap_med"], "pct", f"{stats['ar_rev_gap_med']:+.2f} pct", bal_api_url,
+                "个股(应收账款同比 − 营收同比)中位数（正值越大说明越靠打白条/赊账撑营收，利润含金量越低）",
+                f"{period_label}: 应收−营收剪刀差={stats['ar_rev_gap_med']:+.2f}pct, 应收快于营收>3pct公司占{stats['ar_worse_ratio']}% (n={stats['matched_ar_count']})",
+            )
+        if stats["dso_days_med"] is not None:
+            _add_fund(
+                "corp_dso_days",
+                f"非金融龙头应收账款周转天数 DSO ({period_label})",
+                stats["dso_days_med"], "天", f"{stats['dso_days_med']:.1f} 天", bal_api_url,
+                f"(期末应收账款 / 当期营业总收入) × {period_days}天 中位数（衡量下游回款速度）",
+                f"{period_label}({period_days}天口径): DSO中位={stats['dso_days_med']:.1f}天, 合计应收={ar_tril}万亿元",
+            )
+        if stats["dpo_days_med"] is not None:
+            _add_fund(
+                "corp_dpo_days",
+                f"非金融龙头应付账款周转天数 DPO ({period_label})",
+                stats["dpo_days_med"], "天", f"{stats['dpo_days_med']:.1f} 天", bal_api_url,
+                f"(期末应付账款 / 当期营业成本) × {period_days}天 中位数（衡量产业链向上游压款/账期拖长程度）",
+                f"{period_label}({period_days}天口径): DPO中位={stats['dpo_days_med']:.1f}天, 合计应付={ap_tril}万亿元",
+            )
 
     # 5) 输出各核心进攻 & 红利指数的成分股穿透真实财报指标
     for prefix, (label, page_url, constituents, wt_api_url) in index_weights.items():
