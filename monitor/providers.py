@@ -685,7 +685,7 @@ def collect_index_snapshots(
         if len(closes) >= 5:
             ma5 = round(sum(closes[-5:]) / 5.0, 2)
         if len(closes) >= 20:
-            ma20 = round(sum(closes[-20:]) / 20.0, 2)
+            ma20 = round(statistics.fmean(closes[-20:]), 6)
             below_ma20 = price < ma20
             if closes[-20] > 0:
                 gain20 = round(((price / closes[-20]) - 1.0) * 100.0, 2)
@@ -707,6 +707,8 @@ def collect_index_snapshots(
                 ma5=ma5,
                 ma20=ma20,
                 ma60=ma60,
+                ma180=round(statistics.fmean(closes[-180:]), 6) if len(closes) >= 180 else None,
+                close_5d_ago=closes[-6] if len(closes) >= 6 else None,
                 ma250=ma250,
                 bias_ma250_pct=bias250,
                 gain_60d_pct=gain60,

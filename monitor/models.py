@@ -64,6 +64,8 @@ class IndexSnapshot:
     api_url: str = ""
     as_of: str = ""
     range_52w: dict | None = None
+    ma180: float | None = None
+    close_5d_ago: float | None = None
 
 
 @dataclass

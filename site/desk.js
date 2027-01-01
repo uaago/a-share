@@ -40,8 +40,13 @@ const Weekly = (() => {
         Math.abs((r.close/p.ma250-1)*100-p.bias_ma250_pct)>.02) return null;
     const pos=r.position_pct,bias=p.bias_ma250_pct;
     const hot=pos>=90||bias>=15||(pos>=80&&bias>=8);
+    const pullback=[p.ma180,p.ma20,p.close_5d_ago].every(x=>numeric(x)&&x>0)?{
+      ma180:p.ma180,ma20:p.ma20,bias180:(r.close/p.ma180-1)*100,
+      below:r.close<p.ma180,change5:(r.close/p.close_5d_ago-1)*100,
+      stable:r.close>=p.ma20&&r.close>=p.close_5d_ago
+    }:null;
     return {code,range:r,pos,bias,year:p.ma250,ma60:p.ma60,asOf:p.as_of,source:p.api_url,
-      hot,warm:pos>=70||bias>=8,weak:r.close<p.ma60&&bias<0};
+      hot,warm:pos>=70||bias>=8,weak:r.close<p.ma60&&bias<0,pullback};
   }
 
   function liquidity(view){
@@ -119,7 +124,8 @@ const Weekly = (() => {
         spread};
       if(!estimate) base.details.push(reading("div100_pe_5y_pct","红利低波100 近五年 PE 分位",pe));
       if(!dy) return {...base,...unavailable};
-      if(!line) return {...base,action:"等行情",reason:"近 52 周区间或 250 日均线不完整。保留底仓，本月先不补。"};
+      if(!line?.pullback) return {...base,action:"等行情",reason:"价格区间、均线或近 5 日行情不完整，暂不追加。"};
+      const dip=line.pullback;
       if(line.hot) return {...base,action:"持有停投",reason:"价格已进入偏热区，暂停新增，保留原有份额。"+
         (f.aligned&&f.yoy<0?"样本扣非利润也在下降，等分红持续性改善。":"")};
       if(dy<4) return {...base,action:"暂停加仓",reason:"股息率不足 4%，保留底仓，等待分红或估值改善。"};
@@ -128,14 +134,21 @@ const Weekly = (() => {
       if(!f.aligned||f.yoy<0) return {...base,action:"核实分红",reason:f.aligned?
         "样本扣非利润同比下降。先核实分红能否持续，暂不按高股息加仓。":"财报样本不完整，等盈利和现金流确认。"};
       if(!fundsFlow.cap) return {...base,action:"暂停加仓",reason:fundsFlow.reason+"，先留现金。"};
-      const limits=[line.warm&&"价格偏高",line.weak&&"仍在 60 日线和年线下方",
+      if(dip.below&&!dip.stable) return {...base,action:"等止跌",
+        reason:"已跌破 180 日线。等收盘回到 20 日线或以上、近 5 个交易日涨跌幅也不再为负，再看股息与利差。"};
+      // A confirmed dip can restore the full monthly sleeve, never enlarge it.
+      const recovery=dip.below&&dip.stable&&line.range.close<line.year&&line.pos<=40&&dy>=5;
+      const highYield=dy>=5.5&&spread>=3.8;
+      const limits=[line.warm&&"价格偏高",line.weak&&!recovery&&"仍在 60 日线和年线下方",
         !estimate&&pe==null&&"五年 PE 分位待核",pe>=80&&"五年 PE 分位偏高",
-        !f.sound&&"样本现金流偏弱",dy<5&&"股息率未达 5%",
+        !f.sound&&"样本现金流偏弱",!recovery&&!highYield&&"未达到低位企稳或高息条件",
         fundsFlow.cap===50&&fundsFlow.reason].filter(Boolean);
       const budget=limits.length?50:100;
-      const action=budget===50?"小额定投":dy>=5.5&&spread>=3.8?"分批补仓":"按计划投";
+      const action=budget===50?"小额定投":recovery?"低位多投":"分批补仓";
       return {...base,action,budget,tone:"add",reason:limits.length?
-        limits.join("、")+"，最多用该品种月度额度的一半。":"股息率、利差和财报均通过复核，按低配缺口投入。"};
+        limits.join("、")+"，最多用该品种月度额度的一半。":recovery?
+        "股息率达到 5%，价格低于 180 日线和年线，位于 52 周区间下四成，短线已企稳。低配时可从半份增至一份。":
+        "股息率和利差达到高息条件，按低配缺口分批补。"};
     }
     function growth(key,name){
       const mainland=key!=="hstech",peId=key+"_pe_pct",pbId=key+"_pb_pct";
@@ -223,8 +236,10 @@ const Weekly = (() => {
       held:"两只红利合看目标，达标就持有。超配时停投，优先用新钱补其他低配资产，高位不自动清仓。",
       cash:row.budget?"两只共用一次预算。这只最多用红利月预算的 "+row.budget/2+"%，扣除本月已投，且不超过低配缺口。":
         "这只本月不再追加。未用额度留现金，不转投另一只。",
-      next:(row.line?.hot?"先等价格退出偏热区，再按月复核。":"")+
-        "股息率 ≥ 4.5%、利差 ≥ 2.8 个百分点、同季财报齐全且扣非利润不降，才结合价格和资金面恢复投入。"};
+      next:row.action==="低位多投"?"若仍在 180 日线下，又跌破 20 日线或近 5 日转负，暂停追加。达到目标就停。":
+        row.action==="分批补仓"?"股息率低于 5.5% 或利差小于 3.8 个百分点，重新核对额度。达到目标就停。":
+        (row.budget?"":"价格退出偏热区、股息率 ≥ 4.5%、利差 ≥ 2.8 个百分点，财报和资金面允许时再小额投。")+
+        "股息率 ≥ 5%、价格低于 180 和 250 日线、52 周位置 ≤ 40%，止跌后再考虑多投。"};
     return {held:"保留宽基底仓。若已达目标，停止补仓，不根据单日涨跌来回买卖。",
       cash:row.budget?"仅在低配时最多投入本期该宽基原预算的 "+row.budget+"%，不超过缺口。":"本期不追加，先留现金，不提前用下期预算。",
       next:"PE 分位低于 40%，样本利润不降、现金流覆盖净利且价格未过热、资金面允许时才补。达到 80% 且利润下降再减机动仓。"};

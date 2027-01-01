@@ -207,12 +207,18 @@ function flowDetail(view){
 
 function trendEvidence(line,income){
   if(!line) return sub("缺少同日 52 周区间或完整均线数据，不据此补仓。");
-  const r=line.range,digits=income?3:2;
+  const r=line.range,digits=income?3:2,dip=line.pullback;
   return [
     h("h3",null,income?"价格位置 · ETF "+line.code:"价格位置 · "+line.code),
     note("52 周收盘区间位置",currency(line.pos,1,"%")),
     h("div",{class:"price-range","aria-hidden":"true"},h("i",{style:"left:"+line.pos+"%"})),
     h("div",{class:"range-ends"},h("small",null,"低 "+currency(r.low,digits)),h("small",null,"收盘 "+currency(r.close,digits)),h("small",null,"高 "+currency(r.high,digits))),
+    income&&dip&&[
+      note("180 日均线 / 相对偏离",currency(dip.ma180,4)+" / "+pct(dip.bias180)),
+      note("20 日均线 / 近 5 日涨跌",currency(dip.ma20,4)+" / "+pct(dip.change5)),
+      sub(!dip.below?"价格尚未跌破 180 日线，不触发低位加投。":dip.stable?
+        "已在 180 日线下，收盘不低于 20 日线，近 5 日未跌。还需核实股息率与其他条件。":
+        "已在 180 日线下，尚未同时满足收盘不低于 20 日线、近 5 日不跌。")],
     note("相对 250 日均线",pct(line.bias)),
     note("60 日线 / 250 日线",currency(line.ma60,digits)+" / "+currency(line.year,digits)),
     sub(link(income?"前复权 ETF 收盘价":"指数收盘价",line.source)," · "+r.start+" 至 "+line.asOf+"，共 "+r.count+" 个交易日。区间最低为 0%，最高为 100%。"),
@@ -234,7 +240,10 @@ function guidePanel(view,rows,book,summary){
         "按本机目标缺口和可用现金，本次合计最多可补 "+money(total?limit:0)+" 元，仍受下方月预算限制。"),
       table(["品种","操作","占月预算","每千元示例"],income.map(r=>[r.name,r.action,r.budget/2+"%",r.budget*5+" 元"])),
       note("留作现金",100-total+"%"),
-      h("h3",null,"每月只复核一次投入额度"),
+      h("h3",null,"什么时候可以多投"),
+      h("p",null,"小额定投每只用月总预算的 25%。股息率至少 5%、价格同时低于 180 和 250 日线、52 周位置 ≤ 40%，确认止跌后可提高到 50%。股息率达到 5.5% 且高于十年国债至少 3.8 个百分点时，也可分批用到 50%。"),
+      sub("两种情况都要通过利差、盈利、现金流和资金面检查。跌破 180 日线后，先等收盘不低于 20 日线且近 5 个交易日涨跌幅不为负。"),
+      h("h3",null,"每月只用一次预算"),
       h("p",null,"两只默认各分一半。一只停投，另一只不接收闲置额度。先留足应急现金，再用闲钱补低配。已经达标或超配时不加。"),
       h("p",null,"若合计超配，先把新钱投向组合中其他低配项。只有到个人复盘日仍超出目标、且需要降低风险时，再分批处理超出部分。"),
       sub("页面不读取交易记录，请自行扣除当月已投金额。每天更新行情，每月只用一次预算。"),
@@ -245,6 +254,8 @@ function guidePanel(view,rows,book,summary){
     const personal=book&&view.valid?Weekly.plan(view,book,summary,rows):null;
     popup(row.name+" · "+row.action,
       personal&&sub("个人计划优先 · "+personal.title+"。"+personal.check),
+      row.line?.code==="515450"&&sub(link("南方标普红利低波50 ETF 联接 A · 008163","https://dataclouds.cninfo.com.cn/sjother2/fund/2026/20261027/16ece0902d318d7a1e4cef82a4c058f6.pdf#page=3"),
+        " · 均线看目标 ETF 515450，场外持有表现看联接基金净值。"),
       h("p",null,row.reason),
       h("dl",{class:"trade-steps"},[["已有仓位",steps.held],["新增资金",steps.cash],["改变条件",steps.next]].map(
         ([label,detail])=>[h("dt",null,label),h("dd",null,detail)])),
@@ -429,13 +440,14 @@ function method(view){
     offline&&h("p",null,"持仓超过 7 天，先更新数据。有在途交易先核对到账金额。现金低于已设储备时，优先补足储备。"),
     h("h3",null,"价格位置 · 宽基与红利"),
     h("p",null,"52 周位置按（最新收盘 − 最低收盘）÷（最高收盘 − 最低收盘）计算。年线偏离为收盘价相对最近 250 个交易日平均收盘价的涨跌幅。"),
-    h("p",null,"位置 ≥ 90%、年线偏离 ≥ 15%，或位置 ≥ 80% 且偏离 ≥ 8%，任一成立即停加。位置 ≥ 70%、偏离 ≥ 8% 或同时跌破 60 日线和年线，最多用一半额度。多项限制取最严的一项。"),
+    h("p",null,"位置 ≥ 90%、年线偏离 ≥ 15%，或位置 ≥ 80% 且偏离 ≥ 8%，任一成立即停加。位置 ≥ 70%、偏离 ≥ 8% 或同时跌破 60 日线和年线，最多用一半额度。红利低位企稳时可解除后一项限制。"),
     h("h3",null,"宽基 · 先看 PE 再看走势"),
     h("p",null,"PE 分位低于 40%，同季样本扣非利润不降且经营现金流覆盖净利，才考虑新增。20% 起或价格在年线上方，最多半份。40% 起只持有，60% 起停加，达到 80% 且利润下降才减超配机动仓。"),
     sub("A500 自 2024 年 9 月发布，样本较短。沪深300 PE 分位达到 80% 或缺失时，A500 最多投半份。"),
     h("h3",null,"红利低波 · 股息率与国债利差"),
-    h("p",null,"股息率低于 4% 停加，4% 起持有，4.5% 起小额投，5% 起按计划投，5.5% 起可分批补。新增要求利差至少 2.8 个百分点，分批补要求至少 3.8 个百分点。"),
-    h("p",null,"两只各占每月红利预算的一半。财报不齐或样本扣非利润下降先停投。股息率低于 5%、非金融样本经营现金流低于净利，或红利低波100 自身五年 PE 分位达到 80% 或待核，本只最多用自身额度的一半。南方红利50 不套用另一只的 PE。"),
+    h("p",null,"每只最多占月度红利总预算的 50%。股息率不足 4.5%、高于十年国债不到 2.8 个百分点、同季财报不齐或样本扣非利润下降，均不新增。跌破 180 日线后，等收盘不低于 20 日线且近 5 日不跌再复核。"),
+    h("p",null,"通常每只小额投 25%。股息率 ≥ 5% 且价格低于 180 日线和年线、52 周位置 ≤ 40%、短线企稳，可提高到 50%。另一种可投 50% 的情形是股息率 ≥ 5.5% 且利差 ≥ 3.8 个百分点。均须通过停投与限额条件。"),
+    sub("非金融样本经营现金流低于净利时最多投半份。红利低波100 自身五年 PE 分位达到 80% 或待核时也只投半份，南方红利50 不套用这项数据。多重限制取最严的一项。"),
     h("h3",null,"流动性 · 只收紧新增预算"),
     h("p",null,"隔夜 Shibor ≥ 2.15%、全 A 近 5 日与 60 日均成交额之比低于 0.8、融资余额近 5 日下降，任一成立或缺一项时最多半份。利率偏高且另有一项恶化，或缺两项时暂停新增。ETF 申赎不单独决定仓位。"),
     h("h3",null,"成长 · 防止估值透支"),

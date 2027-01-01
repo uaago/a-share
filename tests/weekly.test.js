@@ -14,6 +14,7 @@ const plan=(data,book)=>Weekly.plan(Weekly.read(data,today),book,book&&Rotation.
 function marketPrice(code,pos=45,bias=0,weak=false){
   const close=1+pos/100;
   return {code,as_of:today,price:close,ma60:close+(weak ? .01 : -.01),ma250:close/(1+bias/100),bias_ma250_pct:bias,
+    ma180:close-.01,ma20:close-.03,close_5d_ago:close-.02,
     range_52w:{low:1,high:2,start:"2025-05-12",count:243,close,position_pct:pos}};
 }
 const fixture=(values,as_of=today)=>({...raw,
@@ -68,7 +69,7 @@ test("A500 distinguishes cheap prices from confirmed earnings and cash flow",()=
 
 test("Dividend tiers depend on yields, spreads and reported earnings",()=>{
   const f={div100_dpn_yoy:1,div100_ocf_np:1,cn10y_yield:1.7,div100_pe_5y_pct:50};
-  for(const [dy,action] of [[3.9,"暂停加仓"],[4,"持有底仓"],[4.5,"小额定投"],[5,"按计划投"],[5.5,"分批补仓"]]){
+  for(const [dy,action] of [[3.9,"暂停加仓"],[4,"持有底仓"],[4.5,"小额定投"],[5,"小额定投"],[5.5,"分批补仓"]]){
     assert.equal(guide({...f,div100_dy:dy})[1].action,action);
   }
   assert.equal(guide({...f,div100_dy:5,cn10y_yield:2.3})[1].action,"持有底仓");
@@ -82,6 +83,43 @@ const redValues={div100_dpn_yoy:3,div100_ocf_np:1.1,div100_dy:5.5,cn10y_yield:1.
 const rowsOf=data=>Weekly.guide(Weekly.read(data,today));
 const red=data=>rowsOf(data).slice(1,3).map(r=>r.budget/2);
 const setMetric=(data,id,edit)=>Object.assign(data.metrics.find(m=>m.id===id),edit);
+
+test("Only a stabilized dividend dip can upgrade an ordinary yield to a full sleeve",()=>{
+  const data=fixture({...redValues,sp_div50_dy:5,div100_dy:5});
+  assert.deepEqual(red(data),[25,25]);
+  const price=marketPrice("515450",40,-5,true);
+  data.indices[2]=price;
+  price.ma180=price.price+.1;
+  price.ma20=price.price+.02;
+  assert.equal(rowsOf(data)[2].action,"等止跌");
+  price.ma20=price.price;
+  price.close_5d_ago=price.price+.01;
+  assert.deepEqual(red(data),[25,0]);
+  price.close_5d_ago=price.price;
+  assert.deepEqual(red(data),[25,50]);
+  assert.equal(rowsOf(data)[2].action,"低位多投");
+  setMetric(data,"sp_div50_dy",{value:4.99});
+  assert.deepEqual(red(data),[25,25]);
+  setMetric(data,"sp_div50_dy",{value:5.1});
+  setMetric(data,"margin_5d_chg_yi",{value:-1});
+  assert.deepEqual(red(data),[25,25]);
+  setMetric(data,"sp_div50_dpn_yoy",{value:-1});
+  assert.deepEqual(red(data),[25,0]);
+});
+
+test("A large spread cannot override an ongoing decline, missing prices or a weak cash flow",()=>{
+  const data=fixture(redValues);
+  const price=marketPrice("515100",30,-4,true);
+  data.indices[1]=price;
+  price.ma180=price.price+.1;
+  assert.deepEqual(red(data),[50,50]);
+  setMetric(data,"div100_ocf_np",{value:.85});
+  assert.deepEqual(red(data),[25,50]);
+  price.close_5d_ago=price.price+.1;
+  assert.deepEqual(red(data),[0,50]);
+  delete price.ma180;
+  assert.equal(rowsOf(data)[1].action,"等行情");
+});
 
 test("52-week and annual limits apply to each ETF independently, without clearing the base",()=>{
   const data=fixture(redValues);

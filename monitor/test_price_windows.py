@@ -3,7 +3,8 @@ from urllib.parse import parse_qs, urlsplit
 import unittest
 from unittest.mock import patch
 
-from .providers import _fetch_csindex_perf_history, _fetch_em_kline, _fetch_tencent_kline, _pe_history, price_windows
+from .providers import (_fetch_csindex_perf_history, _fetch_em_kline, _fetch_tencent_kline,
+                        _pe_history, collect_index_snapshots, price_windows)
 
 
 class PriceWindowTests(unittest.TestCase):
@@ -65,3 +66,14 @@ class PriceWindowTests(unittest.TestCase):
             rows, url = _fetch_em_kline("1."+code)
             self.assertIn("fqt=1", url)
             self.assertEqual(rows[0][1], 1.5)
+
+    @patch("monitor.providers._fetch_tencent_snapshots", return_value=({}, ""))
+    @patch("monitor.providers._fetch_kline_resilient")
+    def test_moving_averages_and_prior_close_use_exact_sessions(self, fetch, _):
+        config = [{"secid": "1.515450", "name": "南方红利50"}]
+        bars = [(d, 1 + i/1000, 0) for i, (d, _, _) in enumerate(self.bars[-260:])]
+        fetch.return_value = (bars, "source")
+        row = collect_index_snapshots(config)[0][0]
+        self.assertEqual((row.ma180, row.ma20, row.close_5d_ago), (1.1695, 1.2495, 1.254))
+        fetch.return_value = (bars[-179:], "source")
+        self.assertIsNone(collect_index_snapshots(config)[0][0].ma180)
